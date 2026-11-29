@@ -1,12 +1,16 @@
 # SC2-NetCore (`sc2-rust-mp`)
 
-> **English summary:** SC2-NetCore is an authoritative, cross-platform multiplayer mod (**Windows x64 & Android**) for **Survivalcraft 2.4 (API 1.9.5.1)**, powered by a native Rust UDP networking & voxel persistence core (`sc_net_core`) and a lightweight C# SC-API bridge. Official website: [laniatek.online](https://laniatek.online). **Note:** This repository is source-available and read-only for code contributions — external Pull Requests are closed automatically; please use **Issues** for bug reports and feature suggestions.
+[![Discord oficial](https://img.shields.io/badge/Discord-SC2--NetCore%20Oficial-5865F2?logo=discord&logoColor=white)](https://discord.gg/hatBFdYh6w)
+[![Web oficial](https://img.shields.io/badge/Web-laniatek.online-10B981)](https://laniatek.online)
+
+> **English summary:** SC2-NetCore is an authoritative, cross-platform multiplayer mod (**Windows x64 & Android**) for **Survivalcraft 2.4 (API 1.9.5.1)**, powered by a native Rust UDP networking & voxel persistence core (`sc_net_core`) and a lightweight C# SC-API bridge. Official website: [laniatek.online](https://laniatek.online) · Official Discord: [discord.gg/hatBFdYh6w](https://discord.gg/hatBFdYh6w). **Note:** This repository is source-available and read-only for code contributions — external Pull Requests are closed automatically; please use **Issues** or our **Discord** for bug reports and feature suggestions.
 
 ---
 
 **SC2-NetCore** trae multijugador autoritativo y multiplataforma (**Windows y Android**, con *crossplay* real) a **Survivalcraft 2.4 (SC-API 1.9.5.1)**. Combina un núcleo nativo de red UDP escrito en **Rust** con un puente gestionado en **C#** y un servidor Relay anti-CGNAT (`relay.laniatek.online`) para jugar con amigos mediante códigos de sala de 6 caracteres sin abrir puertos en el router.
 
 - **Web oficial y descargas:** [https://laniatek.online](https://laniatek.online)
+- **Discord oficial (soporte, reportes de errores, descargas y códigos de sala):** [https://discord.gg/hatBFdYh6w](https://discord.gg/hatBFdYh6w)
 - **Descarga directa (última versión):** [SC2NetCore.scmod](https://github.com/ElOmar3/sc2-rust-mp/releases/latest/download/SC2NetCore.scmod)
 - **Versión actual:** `v1.0.0-beta.1` (`PROTOCOL_VERSION = 1`)
 - **Compatibilidad:** Survivalcraft 2.4 · SC-API `1.9.5.1` · Windows x64 y Android (`arm64-v8a` / `armeabi-v7a`)

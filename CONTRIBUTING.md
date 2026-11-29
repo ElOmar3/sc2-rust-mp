@@ -20,7 +20,9 @@ Aunque no aceptamos cambios de código vía Pull Request, tus reportes y sugeren
 2. **Sugerir una mejora o característica (Feature Request):**
    - Abre un Issue usando la plantilla **Sugerencia de mejora (Feature Request)**.
    - Describe el problema que resuelve y cómo debería comportarse en modo Host y Cliente (tanto en PC como en Android).
-3. **Reportar una vulnerabilidad de seguridad:**
+3. **¿Prefieres no usar GitHub?**
+   - Si te resulta más cómodo reportar fallos, compartir capturas/logs o sugerir mejoras sin crear una cuenta o abrir Issues en GitHub, puedes hacerlo directamente en nuestro **servidor oficial de Discord**: [https://discord.gg/hatBFdYh6w](https://discord.gg/hatBFdYh6w).
+4. **Reportar una vulnerabilidad de seguridad:**
    - **No abras un Issue público.** Sigue las instrucciones de [SECURITY.md](SECURITY.md).
 
 ## Normas básicas
