@@ -1,0 +1,13 @@
+[package]
+name = "sc_net_core"
+version = "1.0.0-beta.1"
+edition = "2021"
+
+[lib]
+name = "sc_net_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+crossbeam-channel = "0.5"
+bytemuck = { version = "1.21", features = ["derive"] }
+lz4_flex = "0.11"

@@ -1,0 +1,39 @@
+Copyright (c) 2026 ElOmar3. All rights reserved.
+
+SOURCE-AVAILABLE LICENSE — ALL RIGHTS RESERVED
+
+1. Permitted Uses
+   You are granted a limited, non-exclusive, revocable, royalty-free right to:
+   (a) View and inspect the source code in this repository solely for personal
+       learning, security auditing, and verifying the integrity of official
+       releases; and
+   (b) Download, install, and use official unmodified binary releases of
+       SC2-NetCore distributed by the author (including via GitHub Releases
+       and https://laniatek.online) free of charge for personal, non-commercial
+       gameplay.
+
+2. Prohibited Uses
+   Without prior explicit written permission from the copyright holder, you
+   may NOT:
+   (a) Redistribute, mirror, publish, or share modified or derivative versions
+       of the source code or compiled binaries;
+   (b) Rebrand, repackage, or redistribute official binaries on third-party
+       platforms, mod packs, or download mirrors;
+   (c) Use the software, source code, or any portion thereof for commercial
+       purposes, monetization, paid hosting services, or commercial products;
+   (d) Remove or alter copyright notices, attribution, or license terms.
+
+3. Contributions
+   This repository is maintained exclusively by the author and does not accept
+   external Pull Requests. Feedback, bug reports, and feature suggestions
+   submitted via GitHub Issues may be used by the author without restriction
+   or obligation.
+
+4. Disclaimer of Warranty
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHOR OR COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM,
+   OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.

@@ -1,0 +1,76 @@
+name: Build Android Native Core (NDK)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'rust_core/**'
+      - 'scripts/build_android_ndk.ps1'
+      - '.github/workflows/build_android.yml'
+
+jobs:
+  build-android-so:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+          add-to-path: false
+
+      - name: Build arm64-v8a & armeabi-v7a release libraries
+        env:
+          NDK_BIN: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin
+        run: |
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android24-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK_BIN/armv7a-linux-androideabi24-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="$NDK_BIN/llvm-ar"
+          export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi24-clang"
+          export AR_armv7_linux_androideabi="$NDK_BIN/llvm-ar"
+
+          cargo build --release --lib --manifest-path rust_core/Cargo.toml --target aarch64-linux-android
+          cargo build --release --lib --manifest-path rust_core/Cargo.toml --target armv7-linux-androideabi
+
+      - name: Verify required FFI symbols in both Android ELF binaries
+        run: |
+          for so in \
+            rust_core/target/aarch64-linux-android/release/libsc_net_core.so \
+            rust_core/target/armv7-linux-androideabi/release/libsc_net_core.so; do
+            echo "=== Checking $so ==="
+            ls -lh "$so"
+            sha256sum "$so"
+            for sym in \
+              sc_rust_init \
+              sc_rust_start_network_endpoint \
+              sc_rust_join_or_host_room_endpoint \
+              sc_rust_get_active_room_code \
+              sc_voxel_init_store \
+              sc_rust_push_creature_sync \
+              sc_rust_push_room_social \
+              sc_rust_push_container_sync \
+              sc_rust_push_projectile_sync \
+              sc_rust_push_combat_event; do
+              grep -qao "$sym" "$so" || { echo "MISSING SYMBOL $sym in $so"; exit 1; }
+            done
+          done
+
+      - name: Upload Android .so artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sc2-netcore-android-so
+          path: |
+            rust_core/target/aarch64-linux-android/release/libsc_net_core.so
+            rust_core/target/armv7-linux-androideabi/release/libsc_net_core.so

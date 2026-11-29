@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Database>
+  <Folder Name="SC2NetCoreEntities" Guid="8f3c21d0-5b74-4a1e-9c0d-2f6a7b1e4d30">
+    <EntityTemplate Name="RemotePlayerPuppet" Guid="7d14a9e2-3c6b-4f85-8a2d-9e1f5c0b6a41" InheritanceParent="bef1b918-6418-41c9-a598-95e8ffd39ab3">
+      <!-- ComponentHealth.Load resolves Factors only through the creature branch; vanilla
+           MalePlayer omits it because real players take the ComponentPlayer branch. -->
+      <MemberComponentTemplate Name="Factors" Guid="2b9c64e1-8d17-4a35-b6e0-4c7f9a23d582" InheritanceParent="78b4c0b4-8bea-d601-b589-812d7c982e5f" />
+    </EntityTemplate>
+  </Folder>
+</Database>

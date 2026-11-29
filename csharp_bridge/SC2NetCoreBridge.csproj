@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>SC2NetCoreBridge</AssemblyName>
+    <RootNamespace>Game</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>disable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <Version>1.0.0-beta.1</Version>
+    <Authors>ElOmar3</Authors>
+    <Description>SC2-NetCore Authoritative Cross-Platform Multiplayer Engine Bridge for Survivalcraft 2.4 (API 1.9.5.1)</Description>
+  </PropertyGroup>
+
+  <!-- Detección condicional de ensamblados reales de Survivalcraft 2 en libs/ -->
+  <PropertyGroup>
+    <HasEngineDll Condition="Exists('libs\Engine.dll')">true</HasEngineDll>
+    <HasScDll Condition="Exists('libs\Survivalcraft.dll')">true</HasScDll>
+    <HasScExe Condition="Exists('libs\Survivalcraft.exe')">true</HasScExe>
+    <HasRealRefs Condition="'$(HasEngineDll)' == 'true' And ('$(HasScDll)' == 'true' Or '$(HasScExe)' == 'true')">true</HasRealRefs>
+  </PropertyGroup>
+
+  <!-- Si existen las referencias reales, activamos SC2_EXTERNAL_REFS y vinculamos los ensamblados -->
+  <PropertyGroup Condition="'$(HasRealRefs)' == 'true'">
+    <DefineConstants>$(DefineConstants);SC2_EXTERNAL_REFS</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(HasRealRefs)' == 'true'">
+    <Reference Include="Engine">
+      <HintPath>libs\Engine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="EntitySystem" Condition="Exists('libs\EntitySystem.dll')">
+      <HintPath>libs\EntitySystem.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Survivalcraft" Condition="'$(HasScDll)' == 'true'">
+      <HintPath>libs\Survivalcraft.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Survivalcraft" Condition="'$(HasScDll)' != 'true' And '$(HasScExe)' == 'true'">
+      <HintPath>libs\Survivalcraft.exe</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <!-- Mensaje informativo en tiempo de compilación sobre el modo de enlace -->
+  <Target Name="DisplayReferenceMode" BeforeTargets="BeforeBuild">
+    <Message Importance="high" Condition="'$(HasRealRefs)' == 'true'" Text="[SC2-NetCore] Compilando con ENSAMBLADOS REALES de Survivalcraft 2 en libs/ (SC2_EXTERNAL_REFS activo)" />
+    <Message Importance="high" Condition="'$(HasRealRefs)' != 'true'" Text="[SC2-NetCore] Compilando en modo STANDALONE con SC2ApiReferenceStubs.cs (copie Engine.dll y Survivalcraft.exe a libs/ para enlace real)" />
+  </Target>
+
+</Project>

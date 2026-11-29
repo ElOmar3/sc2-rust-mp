@@ -1,0 +1,66 @@
+name: Close External Pull Requests
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  close-external-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject and close external Pull Requests safely
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (!pr) {
+              core.info('No pull_request payload found.');
+              return;
+            }
+
+            const author = pr.user?.login || '';
+            if (author === 'ElOmar3') {
+              core.info(`Pull Request #${pr.number} opened by repository owner (${author}); leaving open.`);
+              return;
+            }
+
+            const body = [
+              `Hola @${author}, ¡gracias por tu interés en **SC2-NetCore**!`,
+              '',
+              'Este repositorio es mantenido exclusivamente por su autor y **no acepta Pull Requests externos** (consulta [`CONTRIBUTING.md`](https://github.com/ElOmar3/sc2-rust-mp/blob/main/CONTRIBUTING.md) y [`LICENSE`](https://github.com/ElOmar3/sc2-rust-mp/blob/main/LICENSE)).',
+              '',
+              'Si encontraste un error o deseas proponer una mejora, por favor abre un **Issue** usando nuestras plantillas oficiales.',
+              '',
+              '---',
+              '*(English)* Thanks for your interest in SC2-NetCore. This repository does not accept external Pull Requests. Please open an Issue instead to report bugs or suggest improvements.'
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              body
+            });
+
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              state: 'closed'
+            });
+
+            try {
+              await github.rest.issues.lock({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                lock_reason: 'off-topic'
+              });
+            } catch (err) {
+              core.warning(`Could not lock PR #${pr.number}: ${err.message}`);
+            }
+
+            core.info(`Closed external Pull Request #${pr.number} from @${author}.`);

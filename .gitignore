@@ -1,0 +1,59 @@
+# ---------------------------------------------------------------------------
+# SC2-NetCore — build outputs, binaries and scratch files.
+# Only source, configuration and the technical reports belong in this repo.
+# ---------------------------------------------------------------------------
+
+# Rust: compilation trees. target_p6 is the side tree used by `cargo test` while
+# sc_relay_server.exe is still running off the main one, so it holds no source.
+target/
+target_p6/
+**/*.rs.bk
+
+# Cargo.lock is committed on purpose. rust_core produces binaries (pack_scmod,
+# sc_relay_server, sc_net_bench) whose reproducibility depends on the exact
+# dependency versions pinned here.
+
+# .NET / MSBuild. Spelled out per configuration instead of a bare `bin/` because
+# rust_core/src/bin/ is real source — Cargo discovers those four binaries from
+# that directory name and git cannot re-include files under an excluded dir.
+# The leading `**/` matters: a pattern with an inner slash is otherwise anchored
+# to this file's own directory and would miss csharp_bridge/bin/.
+**/bin/Release/
+**/bin/Debug/
+obj/
+publish/
+*.binlog
+TestResults/
+.vs/
+
+# Third-party engine assemblies. Survivalcraft.dll, Engine.dll and
+# EntitySystem.dll are Candy Rufus's property, are not redistributable and are
+# re-obtained as libs/README.txt explains — that file stays tracked, the
+# catch-all below keeps the assemblies out wherever they are dropped.
+*.dll
+*.dll.config
+*.exe
+*.pdb
+*.cache
+
+# Packaged mods and release folders: these are built from the sources above by
+# `pack_scmod`.
+*.scmod
+/dist/
+
+# Visual Studio / Rider / VS Code user state
+*.user
+*.userosscache
+*.suo
+*.rsuser
+*.DotSettings.user
+
+# Logs, scratch and OS noise
+*.log
+*.tmp
+*.temp
+Bugs/
+docs/
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,37 @@
+name: Sugerencia de mejora (Feature Request)
+description: Propón una nueva función o mejora de experiencia para SC2-NetCore.
+title: "[Mejora]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Comparte tu idea para mejorar SC2-NetCore. Recuerda que este repositorio no acepta Pull Requests externos, pero todas las sugerencias bien detalladas se evalúan en el roadmap del proyecto.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Descripción de la idea o mejora
+      description: Explica con claridad qué funcionalidad te gustaría ver añadida o mejorada.
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: ¿Qué problema resuelve o cómo mejora el multijugador?
+      description: Cuéntanos en qué situación sería útil (Host, Cliente, Windows, Android, etc.).
+    validations:
+      required: true
+
+  - type: dropdown
+    id: target_platforms
+    attributes:
+      label: Plataformas relevantes
+      options:
+        - Windows y Android
+        - Solo Windows
+        - Solo Android
+        - Servidor Relay
+    validations:
+      required: false

@@ -1,0 +1,82 @@
+name: Reporte de error (Bug Report)
+description: Reporta un fallo, desconexión o comportamiento inesperado en SC2-NetCore.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Gracias por reportar un error. Completa todos los campos posibles para ayudarnos a reproducirlo y corregirlo rápido.
+        Si se trata de una vulnerabilidad de seguridad, **no abras un Issue público** y consulta `SECURITY.md`.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Plataforma afectada
+      description: ¿En qué plataforma ocurrió el error?
+      options:
+        - Windows (x64)
+        - Android (arm64-v8a / armeabi-v7a)
+        - Crossplay (Windows + Android)
+        - Relay Server (Linux)
+    validations:
+      required: true
+
+  - type: input
+    id: mod_version
+    attributes:
+      label: Versión de SC2-NetCore
+      description: Versión visible en el menú Multijugador o modinfo.json.
+      placeholder: "1.0.0-beta.1"
+    validations:
+      required: true
+
+  - type: input
+    id: sc_api_version
+    attributes:
+      label: Versión de Survivalcraft / SC-API
+      description: Versión de Survivalcraft y SC-API que estás usando.
+      placeholder: "Survivalcraft 2.4 / SC-API 1.9.5.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: role
+    attributes:
+      label: Rol en la sala
+      options:
+        - Host (Anfitrión)
+        - Cliente
+        - Ambos (Host y Cliente)
+        - Menú principal / Sin sala activa
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Pasos para reproducir
+      description: Describe paso a paso cómo provocar el error.
+      placeholder: |
+        1. Crear sala como Host en Windows.
+        2. Unirse desde Android con el código de 6 caracteres.
+        3. Realizar la acción X...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Resultado esperado vs. resultado real
+      description: ¿Qué esperabas que sucediera y qué ocurrió en realidad?
+    validations:
+      required: true
+
+  - type: textarea
+    id: game_log
+    attributes:
+      label: Fragmento de Game.log (opcional pero muy recomendado)
+      description: Pega aquí las líneas relevantes de Game.log (incluyendo mensajes `[SC2-NetCore]` o `[SC2-Updater]`). Asegúrate de borrar rutas o datos personales si los hubiera.
+      render: text
+    validations:
+      required: false

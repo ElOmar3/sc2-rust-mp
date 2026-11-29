@@ -1,0 +1,11 @@
+{
+  "PackageName": "com.sc2.netcore",
+  "Name": "SC2-NetCore",
+  "Version": "1.0.0-beta.1",
+  "ApiVersion": "1.9",
+  "ScVersion": "2.4.0.0",
+  "Author": "ElOmar3",
+  "Description": "Multijugador autoritativo multiplataforma (Windows/Android) para Survivalcraft 2.4 (API 1.9.5.1), impulsado por nucleo nativo Rust.",
+  "Icon": "icon.png",
+  "Dependencies": []
+}

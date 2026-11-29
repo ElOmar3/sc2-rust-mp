@@ -1,0 +1,10 @@
+<Database Version="2.2">
+  <Entities>
+    <!-- Injects SubsystemMultiplayerBridge into the default World Project template -->
+    <Entity Name="Project">
+      <Values>
+        <Value Name="Subsystems" Type="System.String">Game.SubsystemMultiplayerBridge</Value>
+      </Values>
+    </Entity>
+  </Entities>
+</Database>
