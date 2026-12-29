@@ -9,6 +9,7 @@
 
 pub mod chunk_codec;
 pub mod ffi_types;
+pub mod lan_discovery;
 pub mod net_protocol;
 pub mod net_worker;
 pub mod playit_support;
@@ -16,10 +17,11 @@ pub mod relay_hub;
 pub mod voxel_db;
 
 use ffi_types::{
-    BlockChangeFFI, CombatEventFFI, ContainerSyncFFI, CreatureSyncFFI, PickableEventFFI,
-    PickupEventFFI, PlayerStateFFI, ProjectileSyncFFI, RoomSocialFFI, WorldEventFFI,
-    WorldHandshakeFFI,
+    BlockChangeFFI, CombatEventFFI, ContainerSyncFFI, CreatureSyncFFI, LanHostEntryFFI,
+    PickableEventFFI, PickupEventFFI, PlayerStateFFI, ProjectileSyncFFI, RoomSocialFFI,
+    WorldEventFFI, WorldHandshakeFFI,
 };
+use lan_discovery::{LanBeaconBroadcaster, LanDiscoveryScanner, LanHostMeta, LAN_DISCOVERY_PORT};
 use net_worker::{NetworkMode, NetworkRuntime};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
@@ -34,6 +36,34 @@ pub struct CoreState {
 
 static STATE: AtomicPtr<CoreState> = AtomicPtr::new(std::ptr::null_mut());
 static VOXEL_DB: OnceLock<Mutex<voxel_db::VoxelDbEngine>> = OnceLock::new();
+static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+static LAN_BROADCASTER: OnceLock<Mutex<Option<LanBeaconBroadcaster>>> = OnceLock::new();
+static LAN_SCANNER: OnceLock<Mutex<Option<LanDiscoveryScanner>>> = OnceLock::new();
+
+pub(crate) fn set_last_error(msg: impl Into<String>) {
+    let lock = LAST_ERROR.get_or_init(|| Mutex::new(String::new()));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = msg.into();
+    }
+}
+
+pub(crate) fn clear_last_error() {
+    if let Some(lock) = LAST_ERROR.get() {
+        if let Ok(mut guard) = lock.lock() {
+            guard.clear();
+        }
+    }
+}
+
+#[inline]
+fn lan_broadcaster() -> &'static Mutex<Option<LanBeaconBroadcaster>> {
+    LAN_BROADCASTER.get_or_init(|| Mutex::new(None))
+}
+
+#[inline]
+fn lan_scanner() -> &'static Mutex<Option<LanDiscoveryScanner>> {
+    LAN_SCANNER.get_or_init(|| Mutex::new(None))
+}
 
 #[inline]
 fn voxel_db() -> &'static Mutex<voxel_db::VoxelDbEngine> {
@@ -62,7 +92,10 @@ pub extern "C" fn sc_rust_init() -> i32 {
 
     let runtime = match NetworkRuntime::start(NetworkMode::Offline, 0, None) {
         Ok(rt) => rt,
-        Err(_) => return SC_NET_ERR,
+        Err(e) => {
+            set_last_error(format!("Failed to initialize offline runtime: {}", e));
+            return SC_NET_ERR;
+        }
     };
 
     let state = Box::new(CoreState {
@@ -126,9 +159,13 @@ pub extern "C" fn sc_rust_start_network(
         Ok(new_runtime) => {
             *guard = new_runtime;
             reset_voxel_peer_revisions();
+            clear_last_error();
             SC_NET_OK
         }
-        Err(_) => SC_NET_ERR,
+        Err(e) => {
+            set_last_error(format!("UDP bind/start failed on port {}: {}", bind_port, e));
+            SC_NET_ERR
+        }
     }
 }
 
@@ -159,14 +196,20 @@ pub unsafe extern "C" fn sc_rust_start_network_endpoint(
         let slice = std::slice::from_raw_parts(endpoint_ptr, endpoint_len);
         let endpoint_str = match std::str::from_utf8(slice) {
             Ok(s) => s.trim(),
-            Err(_) => return SC_NET_ERR,
+            Err(_) => {
+                set_last_error("Invalid UTF-8 in network endpoint");
+                return SC_NET_ERR;
+            }
         };
         if endpoint_str.is_empty() {
             None
         } else {
             match net_worker::resolve_ipv4_endpoint(endpoint_str, default_port) {
                 Ok(v4) => Some(SocketAddr::V4(v4)),
-                Err(_) => return SC_NET_ERR,
+                Err(e) => {
+                    set_last_error(e);
+                    return SC_NET_ERR;
+                }
             }
         }
     } else if default_port > 0 && net_mode == NetworkMode::Client {
@@ -185,9 +228,13 @@ pub unsafe extern "C" fn sc_rust_start_network_endpoint(
         Ok(new_runtime) => {
             *guard = new_runtime;
             reset_voxel_peer_revisions();
+            clear_last_error();
             SC_NET_OK
         }
-        Err(_) => SC_NET_ERR,
+        Err(e) => {
+            set_last_error(format!("UDP bind/start failed on port {}: {}", bind_port, e));
+            SC_NET_ERR
+        }
     }
 }
 
@@ -827,12 +874,18 @@ pub unsafe extern "C" fn sc_rust_join_or_host_room_endpoint(
     let endpoint_slice = std::slice::from_raw_parts(relay_endpoint_ptr, relay_endpoint_len);
     let endpoint_str = match std::str::from_utf8(endpoint_slice) {
         Ok(s) => s.trim(),
-        Err(_) => return SC_NET_ERR,
+        Err(_) => {
+            set_last_error("Invalid UTF-8 in relay endpoint");
+            return SC_NET_ERR;
+        }
     };
 
     let relay_v4 = match net_worker::resolve_ipv4_endpoint(endpoint_str, default_port) {
         Ok(v4) => v4,
-        Err(_) => return SC_NET_ERR,
+        Err(e) => {
+            set_last_error(e);
+            return SC_NET_ERR;
+        }
     };
 
     let state_ptr = STATE.load(Ordering::Acquire);
@@ -860,9 +913,16 @@ pub unsafe extern "C" fn sc_rust_join_or_host_room_endpoint(
         Ok(new_runtime) => {
             *guard = new_runtime;
             reset_voxel_peer_revisions();
+            clear_last_error();
             SC_NET_OK
         }
-        Err(_) => SC_NET_ERR,
+        Err(e) => {
+            set_last_error(format!(
+                "Failed to start room socket on port {}: {}",
+                bind_port, e
+            ));
+            SC_NET_ERR
+        }
     }
 }
 
@@ -951,12 +1011,18 @@ pub unsafe extern "C" fn sc_rust_connect_playit(
     let slice = std::slice::from_raw_parts(endpoint_or_code_ptr, len);
     let input_str = match std::str::from_utf8(slice) {
         Ok(s) => s.trim(),
-        Err(_) => return SC_NET_ERR,
+        Err(_) => {
+            set_last_error("Invalid UTF-8 in Playit endpoint");
+            return SC_NET_ERR;
+        }
     };
 
     let target_addr = match playit_support::resolve_or_decode(input_str) {
         Ok(addr) => SocketAddr::V4(addr),
-        Err(_) => return SC_NET_ERR,
+        Err(e) => {
+            set_last_error(format!("Playit/endpoint error: {}", e));
+            return SC_NET_ERR;
+        }
     };
 
     let state_ptr = STATE.load(Ordering::Acquire);
@@ -977,9 +1043,14 @@ pub unsafe extern "C" fn sc_rust_connect_playit(
     match NetworkRuntime::start(NetworkMode::Client, 0, Some(target_addr)) {
         Ok(new_runtime) => {
             *guard = new_runtime;
+            reset_voxel_peer_revisions();
+            clear_last_error();
             SC_NET_OK
         }
-        Err(_) => SC_NET_ERR,
+        Err(e) => {
+            set_last_error(format!("Failed to start client socket: {}", e));
+            SC_NET_ERR
+        }
     }
 }
 
@@ -998,16 +1069,23 @@ pub unsafe extern "C" fn sc_rust_generate_playit_code(
     let slice = std::slice::from_raw_parts(public_endpoint_ptr, len);
     let input_str = match std::str::from_utf8(slice) {
         Ok(s) => s.trim(),
-        Err(_) => return 0,
+        Err(_) => {
+            set_last_error("Invalid UTF-8 in Playit endpoint");
+            return 0;
+        }
     };
 
     let smart_code = match playit_support::encode_endpoint_to_smart_code(input_str) {
         Ok(code) => code,
-        Err(_) => return 0,
+        Err(e) => {
+            set_last_error(format!("Playit endpoint error: {}", e));
+            return 0;
+        }
     };
 
     let code_bytes = smart_code.as_bytes();
     if code_bytes.len() > max_out {
+        set_last_error("Output buffer too small for Playit Smart Code");
         return 0;
     }
 
@@ -1031,17 +1109,28 @@ pub unsafe extern "C" fn sc_rust_generate_playit_code(
         Ok(new_runtime) => {
             *guard = new_runtime;
             reset_voxel_peer_revisions();
+            clear_last_error();
         }
-        Err(_) => return 0,
+        Err(e) => {
+            set_last_error(format!(
+                "Failed to bind UDP port {}: {}",
+                playit_support::DEFAULT_PLAYIT_LOCAL_PORT,
+                e
+            ));
+            return 0;
+        }
     }
 
     std::ptr::copy_nonoverlapping(code_bytes.as_ptr(), code_out_ptr, code_bytes.len());
     code_bytes.len()
 }
 
-/// 12. Gracefully shuts down the SC2-NetCore runtime, flushes & closes SC-VoxelDB, and cleans up resources.
+/// 12. Gracefully shuts down the SC2-NetCore runtime, flushes & closes SC-VoxelDB, stops LAN
+/// discovery threads, and cleans up resources.
 #[no_mangle]
 pub extern "C" fn sc_rust_shutdown() {
+    sc_rust_lan_stop_broadcast();
+    sc_rust_lan_stop_scan();
     if let Some(db_mutex) = VOXEL_DB.get() {
         if let Ok(mut db) = db_mutex.lock() {
             let _ = db.close();
@@ -1053,6 +1142,192 @@ pub extern "C" fn sc_rust_shutdown() {
             drop(Box::from_raw(old));
         }
     }
+}
+
+/// 12b. Copies the last native network/FFI diagnostic error message (UTF-8) into `buf_out`.
+/// Returns the number of bytes written (`0` if no error is recorded).
+///
+/// # Safety
+/// `buf_out` must be valid for writes of `max_len` bytes when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn sc_rust_get_last_error(buf_out: *mut u8, max_len: usize) -> usize {
+    if buf_out.is_null() || max_len == 0 {
+        return 0;
+    }
+    let Some(lock) = LAST_ERROR.get() else {
+        return 0;
+    };
+    let Ok(guard) = lock.lock() else {
+        return 0;
+    };
+    if guard.is_empty() {
+        return 0;
+    }
+    let bytes = guard.as_bytes();
+    let mut len = bytes.len().min(max_len);
+    while len > 0 && std::str::from_utf8(&bytes[..len]).is_err() {
+        len -= 1;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_out, len);
+    len
+}
+
+/// 12c. Starts or updates lightweight UDP broadcast LAN host announcements on port 28911.
+/// Degrades gracefully if broadcast is restricted by the OS/Wi-Fi AP.
+///
+/// # Safety
+/// Non-null buffer pointers must be valid for reads of their corresponding `*_len` bytes.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn sc_rust_lan_start_broadcast(
+    host_port: u16,
+    player_count: u8,
+    max_players: u8,
+    game_mode: u8,
+    host_name_ptr: *const u8,
+    host_name_len: usize,
+    world_name_ptr: *const u8,
+    world_name_len: usize,
+    extra_broadcasts_ptr: *const u8,
+    extra_broadcasts_len: usize,
+) -> i32 {
+    if host_port == 0 {
+        set_last_error("Invalid LAN host port 0");
+        return SC_NET_ERR;
+    }
+    let host_name = if !host_name_ptr.is_null() && host_name_len > 0 {
+        std::slice::from_raw_parts(host_name_ptr, host_name_len.min(128))
+    } else {
+        b"Host"
+    };
+    let world_name = if !world_name_ptr.is_null() && world_name_len > 0 {
+        std::slice::from_raw_parts(world_name_ptr, world_name_len.min(128))
+    } else {
+        b"LAN"
+    };
+    let extra_csv = if !extra_broadcasts_ptr.is_null() && extra_broadcasts_len > 0 {
+        let slice = std::slice::from_raw_parts(extra_broadcasts_ptr, extra_broadcasts_len.min(512));
+        std::str::from_utf8(slice).unwrap_or("")
+    } else {
+        ""
+    };
+
+    let meta = LanHostMeta::new(
+        host_port,
+        player_count,
+        max_players,
+        game_mode,
+        host_name,
+        world_name,
+    );
+
+    let Ok(mut guard) = lan_broadcaster().lock() else {
+        return SC_NET_ERR;
+    };
+    if let Some(ref existing) = *guard {
+        existing.update_meta(meta, extra_csv, LAN_DISCOVERY_PORT);
+        return SC_NET_OK;
+    }
+    match LanBeaconBroadcaster::start(LAN_DISCOVERY_PORT, meta, extra_csv) {
+        Ok(b) => {
+            *guard = Some(b);
+            SC_NET_OK
+        }
+        Err(e) => {
+            set_last_error(format!("LAN broadcast init failed: {}", e));
+            SC_NET_ERR
+        }
+    }
+}
+
+/// 12d. Stops LAN host UDP broadcast announcements.
+#[no_mangle]
+pub extern "C" fn sc_rust_lan_stop_broadcast() {
+    if let Some(lock) = LAN_BROADCASTER.get() {
+        if let Ok(mut guard) = lock.lock() {
+            if let Some(mut b) = guard.take() {
+                b.shutdown();
+            }
+        }
+    }
+}
+
+/// 12e. Starts lightweight UDP broadcast LAN host scanning on port 28911 (with ephemeral fallback).
+///
+/// # Safety
+/// `extra_broadcasts_ptr` must be valid for reads of `extra_broadcasts_len` bytes when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn sc_rust_lan_start_scan(
+    extra_broadcasts_ptr: *const u8,
+    extra_broadcasts_len: usize,
+) -> i32 {
+    let extra_csv = if !extra_broadcasts_ptr.is_null() && extra_broadcasts_len > 0 {
+        let slice = std::slice::from_raw_parts(extra_broadcasts_ptr, extra_broadcasts_len.min(512));
+        std::str::from_utf8(slice).unwrap_or("")
+    } else {
+        ""
+    };
+
+    let Ok(mut guard) = lan_scanner().lock() else {
+        return SC_NET_ERR;
+    };
+    if let Some(mut old) = guard.take() {
+        old.shutdown();
+    }
+    match LanDiscoveryScanner::start(LAN_DISCOVERY_PORT, extra_csv) {
+        Ok(scanner) => {
+            *guard = Some(scanner);
+            SC_NET_OK
+        }
+        Err(e) => {
+            set_last_error(format!("LAN scan init failed: {}", e));
+            SC_NET_ERR
+        }
+    }
+}
+
+/// 12f. Stops LAN host UDP scanning.
+#[no_mangle]
+pub extern "C" fn sc_rust_lan_stop_scan() {
+    if let Some(lock) = LAN_SCANNER.get() {
+        if let Ok(mut guard) = lock.lock() {
+            if let Some(mut s) = guard.take() {
+                s.shutdown();
+            }
+        }
+    }
+}
+
+/// 12g. Polls currently discovered LAN hosts into `out_ptr` (up to `max_len` entries).
+///
+/// # Safety
+/// `out_ptr` must be aligned to `LanHostEntryFFI` and valid for writes of `max_len` entries.
+#[no_mangle]
+pub unsafe extern "C" fn sc_rust_lan_poll_hosts(
+    out_ptr: *mut LanHostEntryFFI,
+    max_len: usize,
+) -> usize {
+    if out_ptr.is_null() || max_len == 0 {
+        return 0;
+    }
+    let align = std::mem::align_of::<LanHostEntryFFI>();
+    if !(out_ptr as usize).is_multiple_of(align) {
+        return 0;
+    }
+    let Some(lock) = LAN_SCANNER.get() else {
+        return 0;
+    };
+    let Ok(guard) = lock.lock() else {
+        return 0;
+    };
+    let Some(ref scanner) = *guard else {
+        return 0;
+    };
+    let entries = scanner.snapshot_hosts(max_len);
+    for (i, entry) in entries.iter().enumerate() {
+        std::ptr::write(out_ptr.add(i), *entry);
+    }
+    entries.len()
 }
 
 /// 13. Sets Host world metadata (seed, time of day, game mode, host position) for transmission to clients.

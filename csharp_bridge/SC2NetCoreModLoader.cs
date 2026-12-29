@@ -87,12 +87,18 @@ namespace Game
 #if SC2_EXTERNAL_REFS
                 NativeBridge.RegisterModEntity(this.Entity);
 #endif
-                NativeBridge.sc_rust_init();
-                Log.Information("[SC2-NetCore] Native Rust core initialized successfully.");
+                if (NativeBridge.TryInitializeNativeCore(out string nativeErr))
+                {
+                    Log.Information("[SC2-NetCore] Native Rust core initialized successfully.");
+                }
+                else
+                {
+                    Log.Error($"[SC2-NetCore] Native Rust core failed to initialize: {nativeErr}");
+                }
             }
             catch (Exception ex)
             {
-                Log.Warning($"[SC2-NetCore] Native core startup notice: {ex.Message}");
+                Log.Error($"[SC2-NetCore] Native core startup error: {ex.Message}");
             }
 
             // 3. Eagerly load/create local player profile (sc2_profile.json) on writable platform path

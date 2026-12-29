@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -37,12 +40,13 @@ namespace Game
         private const float LocalAppearancePollIntervalSeconds = 0.45f;
         private const int SkinChunksSendBudgetPerFrame = 6;
 
-        public const string ModVersion = "1.0.0-beta.1";
+        public const string ModVersion = "1.0.0-beta.2";
         public const string DefaultWanRelayHost = "relay.laniatek.online";
         public const ushort DefaultRelayPort = 28900;
         public const string DefaultWanRelayEndpoint = "relay.laniatek.online:28900";
         public const string DefaultLocalRelayHost = "127.0.0.1";
         public const string DefaultLocalRelayEndpoint = "127.0.0.1:28900";
+        public const ushort DefaultLanPort = 28910;
 
         private sealed class LocalProfileConfig
         {
@@ -51,6 +55,7 @@ namespace Game
             public string Nickname { get; set; } = string.Empty;
             public string RelayEndpoint { get; set; } = string.Empty;
             public string LastWanRelayEndpoint { get; set; } = string.Empty;
+            public string LastLanEndpoint { get; set; } = string.Empty;
         }
 
         private sealed class PersistedSlotEntry
@@ -116,7 +121,30 @@ namespace Game
         private static string s_localRelayHost = DefaultWanRelayHost;
         private static ushort s_localRelayPort = DefaultRelayPort;
         private static string s_lastWanRelayEndpoint = DefaultWanRelayEndpoint;
+        private static string s_lastLanEndpoint = string.Empty;
         private static string s_localProfilePath = string.Empty;
+        private static bool s_isLanDirectMode;
+        private static ushort s_activeLanPort = DefaultLanPort;
+
+        public static bool IsLanDirectMode
+        {
+            get => s_isLanDirectMode;
+            internal set => s_isLanDirectMode = value;
+        }
+
+        public static ushort ActiveLanPort => s_activeLanPort;
+
+        public static string LastLanEndpoint
+        {
+            get
+            {
+                EnsureLocalProfileLoaded();
+                lock (s_profileLock)
+                {
+                    return s_lastLanEndpoint;
+                }
+            }
+        }
 
         // Per-session Packet 0x0F buffers & telemetry
         private readonly RoomSocialFFI[] m_socialPollBuffer = new RoomSocialFFI[64];
@@ -343,6 +371,419 @@ namespace Game
             return true;
         }
 
+        /// <summary>
+        /// Parses a LAN host endpoint (`192.168.1.50` or `192.168.1.50:28910`) with tolerance for
+        /// stray spaces/newlines injected by Android soft keyboards around `.` and `:`.
+        /// </summary>
+        public static bool TryParseLanEndpoint(
+            string raw,
+            out string host,
+            out ushort port,
+            out string normalized,
+            out string error)
+        {
+            host = string.Empty;
+            port = DefaultLanPort;
+            normalized = string.Empty;
+            error = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                error = "Ingresa la IP LAN del Host (ej. 192.168.1.50).";
+                return false;
+            }
+
+            string trimmed = raw.Trim();
+            if (trimmed.Length > 128)
+            {
+                error = "Direccion LAN demasiado larga.";
+                return false;
+            }
+
+            string rawHost = trimmed;
+            ushort parsedPort = DefaultLanPort;
+            int colonIdx = trimmed.LastIndexOf(':');
+            if (colonIdx >= 0)
+            {
+                rawHost = trimmed.Substring(0, colonIdx).Trim();
+                string portPart = trimmed.Substring(colonIdx + 1).Trim();
+                if (!ushort.TryParse(portPart, out parsedPort) || parsedPort == 0)
+                {
+                    error = "Puerto LAN invalido (usa 1-65535, por defecto 28910).";
+                    return false;
+                }
+            }
+
+            // Mobile soft keyboards often auto-insert a space after '.' (e.g. "192. 168. 1. 50").
+            bool looksNumericIpv4 = true;
+            for (int i = 0; i < rawHost.Length; i++)
+            {
+                char c = rawHost[i];
+                if (!((c >= '0' && c <= '9') || c == '.' || char.IsWhiteSpace(c)))
+                {
+                    looksNumericIpv4 = false;
+                    break;
+                }
+            }
+
+            string cleanHost;
+            if (looksNumericIpv4)
+            {
+                StringBuilder sb = new(rawHost.Length);
+                for (int i = 0; i < rawHost.Length; i++)
+                {
+                    char c = rawHost[i];
+                    if (!char.IsWhiteSpace(c) && !char.IsControl(c))
+                    {
+                        sb.Append(c);
+                    }
+                }
+                cleanHost = sb.ToString();
+            }
+            else
+            {
+                cleanHost = rawHost;
+            }
+
+            if (string.IsNullOrEmpty(cleanHost))
+            {
+                error = "Host/IP LAN vacio.";
+                return false;
+            }
+
+            if (IPAddress.TryParse(cleanHost, out IPAddress parsedIp))
+            {
+                if (parsedIp.AddressFamily != AddressFamily.InterNetwork)
+                {
+                    error = "LAN Directo usa IPv4 (ej. 192.168.1.50).";
+                    return false;
+                }
+                cleanHost = parsedIp.ToString();
+            }
+            else
+            {
+                for (int i = 0; i < cleanHost.Length; i++)
+                {
+                    char c = cleanHost[i];
+                    bool ok = (c >= 'a' && c <= 'z')
+                        || (c >= 'A' && c <= 'Z')
+                        || (c >= '0' && c <= '9')
+                        || c == '.'
+                        || c == '-';
+                    if (!ok)
+                    {
+                        error = "Formato IP LAN invalido (ej. 192.168.1.50:28910).";
+                        return false;
+                    }
+                }
+                if (cleanHost.StartsWith(".") || cleanHost.EndsWith(".") || cleanHost.Contains(".."))
+                {
+                    error = "Formato IP/Host LAN invalido.";
+                    return false;
+                }
+            }
+
+            host = cleanHost;
+            port = parsedPort;
+            normalized = $"{cleanHost}:{parsedPort}";
+            return true;
+        }
+
+        public static void SaveLastLanEndpoint(string normalized)
+        {
+            if (string.IsNullOrWhiteSpace(normalized)) return;
+            EnsureLocalProfileLoaded();
+            lock (s_profileLock)
+            {
+                s_lastLanEndpoint = normalized.Trim();
+                SaveLocalProfileUnlocked();
+            }
+        }
+
+        private static bool IsPrivateLanIpv4(IPAddress ip)
+        {
+            if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] b = ip.GetAddressBytes();
+            if (b.Length != 4) return false;
+            if (b[0] == 10) return true;
+            if (b[0] == 192 && b[1] == 168) return true;
+            if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
+            return false;
+        }
+
+        private static bool IsIgnoredLanInterfaceName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            string n = name.ToLowerInvariant();
+            return n.StartsWith("lo")
+                || n.StartsWith("rmnet")
+                || n.StartsWith("ccmni")
+                || n.StartsWith("pdp")
+                || n.StartsWith("wwan")
+                || n.StartsWith("tun")
+                || n.StartsWith("tap")
+                || n.StartsWith("ppp")
+                || n.StartsWith("dummy")
+                || n.StartsWith("v4-rmnet")
+                || n.Contains("cellular")
+                || n.Contains("vpn")
+                || n.Contains("loopback");
+        }
+
+        private static int ScoreLanInterface(NetworkInterface ni, IPAddress ip)
+        {
+            string name = (ni?.Name ?? string.Empty).ToLowerInvariant();
+            string desc = (ni?.Description ?? string.Empty).ToLowerInvariant();
+            if (IsIgnoredLanInterfaceName(name) || IsIgnoredLanInterfaceName(desc))
+            {
+                return -1000;
+            }
+
+            byte[] b = ip.GetAddressBytes();
+            if (b.Length != 4 || b[0] == 127 || (b[0] == 169 && b[1] == 254))
+            {
+                return -1000;
+            }
+
+            int score = 0;
+            if (IsPrivateLanIpv4(ip)) score += 100;
+            if (b[0] == 192 && b[1] == 168) score += 25;
+
+            if (name.StartsWith("wlan") || name.StartsWith("swlan") || name.StartsWith("ap") || name.Contains("wifi") || name.Contains("softap"))
+            {
+                score += 80;
+            }
+            else if (ni != null && ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
+            {
+                score += 70;
+            }
+            else if (ni != null && ni.NetworkInterfaceType == NetworkInterfaceType.Ethernet)
+            {
+                score += 50;
+            }
+
+            if (desc.Contains("virtual") || desc.Contains("vethernet") || desc.Contains("wsl") || desc.Contains("hyper-v") || desc.Contains("vmware") || desc.Contains("virtualbox"))
+            {
+                score -= 60;
+            }
+
+            return score;
+        }
+
+        /// <summary>
+        /// Detects the best local LAN IPv4 address (preferring Wi-Fi/Hotspot wlan0/ap0/Ethernet
+        /// RFC1918 addresses and filtering out loopback, link-local, and cellular rmnet interfaces)
+        /// plus subnet broadcast addresses for Android/Windows LAN discovery.
+        /// </summary>
+        public static void DetectLocalLanNetwork(out string bestLocalIpv4, out string broadcastTargetsCsv)
+        {
+            bestLocalIpv4 = string.Empty;
+            int bestScore = int.MinValue;
+            List<string> broadcasts = new();
+
+            try
+            {
+                NetworkInterface[] interfaces = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < interfaces.Length; i++)
+                {
+                    NetworkInterface ni = interfaces[i];
+                    try
+                    {
+                        if (ni == null || ni.OperationalStatus != OperationalStatus.Up) continue;
+                        if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+
+                        IPInterfaceProperties props = ni.GetIPProperties();
+                        if (props?.UnicastAddresses == null) continue;
+
+                        foreach (UnicastIPAddressInformation uni in props.UnicastAddresses)
+                        {
+                            IPAddress ip = uni?.Address;
+                            if (ip == null || ip.AddressFamily != AddressFamily.InterNetwork) continue;
+
+                            int score = ScoreLanInterface(ni, ip);
+                            if (score < 0) continue;
+
+                            string ipStr = ip.ToString();
+                            if (score > bestScore)
+                            {
+                                bestScore = score;
+                                bestLocalIpv4 = ipStr;
+                            }
+
+                            try
+                            {
+                                IPAddress mask = uni.IPv4Mask;
+                                if (mask != null && mask.AddressFamily == AddressFamily.InterNetwork)
+                                {
+                                    byte[] ipBytes = ip.GetAddressBytes();
+                                    byte[] maskBytes = mask.GetAddressBytes();
+                                    if (ipBytes.Length == 4 && maskBytes.Length == 4)
+                                    {
+                                        byte[] bcast = new byte[4];
+                                        for (int k = 0; k < 4; k++)
+                                        {
+                                            bcast[k] = (byte)(ipBytes[k] | (~maskBytes[k] & 0xFF));
+                                        }
+                                        string bcastStr = new IPAddress(bcast).ToString();
+                                        if (bcastStr != "0.0.0.0" && !broadcasts.Contains(bcastStr))
+                                        {
+                                            broadcasts.Add(bcastStr);
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"[SC2-NetCore] LAN NetworkInterface enumeration notice: {ex.Message}");
+            }
+
+            // Fallback UDP routing probe (does NOT transmit packets; queries OS routing table)
+            if (string.IsNullOrEmpty(bestLocalIpv4))
+            {
+                try
+                {
+                    using Socket probe = new(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                    probe.Connect(new IPEndPoint(IPAddress.Parse("192.168.255.254"), DefaultLanPort));
+                    if (probe.LocalEndPoint is IPEndPoint localEp
+                        && localEp.Address.AddressFamily == AddressFamily.InterNetwork
+                        && !IPAddress.IsLoopback(localEp.Address))
+                    {
+                        byte[] b = localEp.Address.GetAddressBytes();
+                        if (!(b[0] == 169 && b[1] == 254))
+                        {
+                            bestLocalIpv4 = localEp.Address.ToString();
+                            string guessBcast = $"{b[0]}.{b[1]}.{b[2]}.255";
+                            if (!broadcasts.Contains(guessBcast)) broadcasts.Add(guessBcast);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (!broadcasts.Contains("255.255.255.255"))
+            {
+                broadcasts.Add("255.255.255.255");
+            }
+            broadcastTargetsCsv = string.Join(",", broadcasts);
+        }
+
+        public static bool StartLanDirectHost(ushort port, out string localEndpointDisplay, out string error)
+        {
+            error = string.Empty;
+            localEndpointDisplay = string.Empty;
+            if (!NativeBridge.IsNativeCoreReady)
+            {
+                error = string.IsNullOrEmpty(NativeBridge.LastNativeLoadError)
+                    ? "Motor nativo Rust no inicializado."
+                    : NativeBridge.LastNativeLoadError;
+                return false;
+            }
+
+            ushort bindPort = port > 0 ? port : DefaultLanPort;
+            NativeBridge.LanStopScan();
+            int rc = NativeBridge.StartNetwork(NetworkMode.Host, bindPort, null, 0);
+            if (rc != 0)
+            {
+                string nativeErr = NativeBridge.GetLastNativeError();
+                error = string.IsNullOrEmpty(nativeErr)
+                    ? $"No se pudo abrir puerto UDP {bindPort} para LAN."
+                    : $"Error LAN (puerto {bindPort}): {nativeErr}";
+                return false;
+            }
+
+            s_isLanDirectMode = true;
+            s_activeLanPort = bindPort;
+            SetActiveRoom(true, $"LAN:{bindPort}");
+            DetectLocalLanNetwork(out string localIp, out string bcastCsv);
+            localEndpointDisplay = string.IsNullOrEmpty(localIp) ? $"<IP Wi-Fi>:{bindPort}" : $"{localIp}:{bindPort}";
+
+            RefreshLanHostBeaconMetadata(bcastCsv);
+            Log.Information($"[SC2-NetCore] Direct LAN Host started on 0.0.0.0:{bindPort} (local={localEndpointDisplay}, broadcasts='{bcastCsv}').");
+            return true;
+        }
+
+        public static bool StartLanDirectClient(string rawEndpoint, out string normalizedEndpoint, out string error)
+        {
+            normalizedEndpoint = string.Empty;
+            error = string.Empty;
+
+            if (!NativeBridge.IsNativeCoreReady)
+            {
+                error = string.IsNullOrEmpty(NativeBridge.LastNativeLoadError)
+                    ? "Motor nativo Rust no inicializado."
+                    : NativeBridge.LastNativeLoadError;
+                return false;
+            }
+
+            if (!TryParseLanEndpoint(rawEndpoint, out string host, out ushort port, out normalizedEndpoint, out error))
+            {
+                return false;
+            }
+
+            StopLanHostBeacon();
+            int rc = NativeBridge.StartNetwork(NetworkMode.Client, 0, host, port);
+            if (rc != 0)
+            {
+                string nativeErr = NativeBridge.GetLastNativeError();
+                error = string.IsNullOrEmpty(nativeErr)
+                    ? $"No se pudo conectar por LAN a {normalizedEndpoint}."
+                    : $"Error LAN ({normalizedEndpoint}): {nativeErr}";
+                return false;
+            }
+
+            SaveLastLanEndpoint(normalizedEndpoint);
+            s_isLanDirectMode = true;
+            s_activeLanPort = port;
+            SetActiveRoom(false, $"LAN:{host}:{port}");
+            Log.Information($"[SC2-NetCore] Direct LAN Client connecting to {normalizedEndpoint}...");
+            return true;
+        }
+
+        public static void RefreshLanHostBeaconMetadata(string precomputedBroadcastsCsv = null)
+        {
+            if (!s_isLanDirectMode || !IsRoomActive || !IsHost || !NativeBridge.IsNativeCoreReady)
+            {
+                return;
+            }
+
+            SubsystemMultiplayerBridge bridge = s_activeBridgeInstance;
+            byte players = (byte)Math.Clamp((int)((bridge?.ConnectedPeers ?? 0) + 1), 1, 8);
+            GameMode? mode = GetCurrentWorldGameMode();
+            byte gameModeByte = mode.HasValue ? (byte)mode.Value : (byte)0;
+            string worldName = bridge?.m_subsystemGameInfo?.WorldSettings?.Name;
+            if (string.IsNullOrWhiteSpace(worldName))
+            {
+                worldName = "Esperando mundo...";
+            }
+
+            string bcastCsv = precomputedBroadcastsCsv;
+            if (string.IsNullOrEmpty(bcastCsv))
+            {
+                DetectLocalLanNetwork(out _, out bcastCsv);
+            }
+
+            NativeBridge.LanStartBroadcast(
+                s_activeLanPort,
+                players,
+                8,
+                gameModeByte,
+                LocalNickname,
+                worldName,
+                bcastCsv);
+        }
+
+        public static void StopLanHostBeacon()
+        {
+            s_isLanDirectMode = false;
+            NativeBridge.LanStopBroadcast();
+        }
+
         public static bool TryToggleLocalVsWanRelay(out string activeEndpoint, out bool isLocal)
         {
             EnsureLocalProfileLoaded();
@@ -433,6 +874,12 @@ namespace Game
                             else if (string.IsNullOrWhiteSpace(s_lastWanRelayEndpoint))
                             {
                                 s_lastWanRelayEndpoint = DefaultWanRelayEndpoint;
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(cfg.LastLanEndpoint)
+                                && TryParseLanEndpoint(cfg.LastLanEndpoint, out _, out _, out string lanNorm, out _))
+                            {
+                                s_lastLanEndpoint = lanNorm;
                             }
 
                             // Phase 15.4: One-time migration for legacy profiles (ProfileVersion < 2) that
@@ -636,7 +1083,8 @@ namespace Game
                     PlayerUid = s_localPlayerUid,
                     Nickname = s_localNickname,
                     RelayEndpoint = $"{s_localRelayHost}:{s_localRelayPort}",
-                    LastWanRelayEndpoint = s_lastWanRelayEndpoint
+                    LastWanRelayEndpoint = s_lastWanRelayEndpoint,
+                    LastLanEndpoint = s_lastLanEndpoint
                 };
                 string json = JsonSerializer.Serialize(cfg, s_socialJsonOptions);
                 AtomicWriteUtf8File(s_localProfilePath, json);
@@ -1064,6 +1512,7 @@ namespace Game
 
                 // Transition ONLY the network worker to Offline while keeping SC-VoxelDB open and intact
                 // in RAM for this loaded world, so reopening a Host room never loses preexisting terrain/snow/ice deltas!
+                StopLanHostBeacon();
                 NativeBridge.StartNetwork(NetworkMode.Offline, 0, null, 0);
                 SetActiveRoom(false, string.Empty);
                 IsHost = false;
@@ -1122,7 +1571,10 @@ namespace Game
                     TextBoxWidget.ShowInputMethod();
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Log.Warning($"[SC2-NetCore] Virtual keyboard notice: {ex.Message}");
+            }
         }
 
         internal void AddChatEntry(string sender, string text, bool isSystem, Color color)

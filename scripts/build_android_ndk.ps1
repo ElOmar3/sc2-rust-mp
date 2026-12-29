@@ -90,6 +90,7 @@ foreach ($target in @("aarch64-linux-android", "armv7-linux-androideabi")) {
 $env:ANDROID_NDK_HOME = $resolvedNdk
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $arm64Clang
 $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_AR = $llvmAr
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=-Wl,-z,max-page-size=16384"
 $env:CC_aarch64_linux_android = $arm64Clang
 $env:AR_aarch64_linux_android = $llvmAr
 
@@ -120,6 +121,24 @@ foreach ($item in @(@("arm64-v8a", $arm64So), @("armeabi-v7a", $armv7So))) {
     $hash = (Get-FileHash -Path $path -Algorithm SHA256).Hash
     Write-Host "[+] Built $abi : $($fi.Length) bytes | SHA256=$hash"
 }
+
+# Verify Android 15/16 16 KB page-size alignment on arm64-v8a PT_LOAD segments
+$arm64Bytes = [System.IO.File]::ReadAllBytes($arm64So)
+$ePhoff = [BitConverter]::ToUInt64($arm64Bytes, 32)
+$ePhentsize = [BitConverter]::ToUInt16($arm64Bytes, 54)
+$ePhnum = [BitConverter]::ToUInt16($arm64Bytes, 56)
+for ($i = 0; $i -lt $ePhnum; $i++) {
+    $off = [int]($ePhoff + $i * $ePhentsize)
+    $pType = [BitConverter]::ToUInt32($arm64Bytes, $off)
+    if ($pType -eq 1) {
+        $pAlign = [BitConverter]::ToUInt64($arm64Bytes, $off + 48)
+        if ($pAlign -lt 16384) {
+            Write-Error "arm64-v8a PT_LOAD[$i] has p_align=$pAlign (< 16384). Android 15/16 16 KB page alignment failed!"
+            exit 1
+        }
+    }
+}
+Write-Host "[+] Verified arm64-v8a ELF PT_LOAD alignment >= 16384 bytes (Android 15/16 16 KB page-size compatible)."
 
 if (-not $SkipPack) {
     Write-Host "`n[*] Running pack_scmod to verify symbols and package SC2NetCore.scmod..."

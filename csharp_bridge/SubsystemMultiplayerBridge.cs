@@ -814,6 +814,8 @@ namespace Game
         public static Vector3? PendingSpawnHostPosition { get; set; } = null;
         public static WorldHandshakeFFI? CachedHandshake { get; set; } = null;
         public static bool IsHost { get; set; } = false;
+        internal static bool PreserveNetworkAcrossClientWorldSwitch { get; set; } = false;
+        private float m_lanBeaconRefreshTimer = 0f;
 
         /// <summary>
         /// A room was activated through the menu or F8/F9. This is deliberately NOT a connectivity claim:
@@ -1088,6 +1090,7 @@ namespace Game
             // gate stays shut until Update() has seen 2.0s of settled simulation with a live local player,
             // so the procedural-generation and light-propagation flood never reaches the wire.
             s_isGameplayActive = false;
+            PreserveNetworkAcrossClientWorldSwitch = false;
             s_pendingRespawnTeleportToHost = false;
             s_postRespawnTeleportHighlightUntil = 0.0;
             m_gameplayGateTimer = 0f;
@@ -1163,7 +1166,10 @@ namespace Game
             }
             if (m_font == null) m_font = BitmapFont.DebugFont;
 
-            NativeBridge.sc_rust_init();
+            if (!NativeBridge.IsNativeCoreReady)
+            {
+                NativeBridge.TryInitializeNativeCore(out _);
+            }
 
             string hostWorldSystemPath = string.Empty;
             if (!IsRoomActive || IsHost)
@@ -1175,6 +1181,10 @@ namespace Game
             if (IsHost)
             {
                 BroadcastHostWorldInfo(Project);
+                if (IsLanDirectMode)
+                {
+                    RefreshLanHostBeaconMetadata();
+                }
             }
             else
             {
@@ -1284,7 +1294,10 @@ namespace Game
 
         public override void Dispose()
         {
-            if (IsRoomActive)
+            bool preserveClientSession = PreserveNetworkAcrossClientWorldSwitch;
+            PreserveNetworkAcrossClientWorldSwitch = false;
+
+            if (IsRoomActive && !preserveClientSession)
             {
                 if (IsHost)
                 {
@@ -1320,19 +1333,28 @@ namespace Game
             ResetCreaturesState();
             ResetSocialState();
 
-            // Clear static handshake and spawn positions for clean next session
-            CachedHandshake = null;
-            PendingSpawnHostPosition = null;
+            if (!preserveClientSession)
+            {
+                // Clear static handshake and spawn positions for clean next session
+                CachedHandshake = null;
+                PendingSpawnHostPosition = null;
 
-            FlushVoxelDbToDisk();
-            NativeBridge.sc_rust_shutdown();
+                FlushVoxelDbToDisk();
+                StopLanHostBeacon();
+                NativeBridge.LanStopScan();
+                if (NativeBridge.IsNativeCoreReady)
+                {
+                    NativeBridge.sc_rust_shutdown();
+                }
 
-            // Reset static room/session state so reopening a world never inherits a stale Online HUD
-            // or Client role after Rust's NetworkRuntime was torn down to Offline.
-            SetActiveRoom(false, string.Empty);
-            IsHost = false;
-            LocalPlayerId = 0;
-            MultiplayerMenuDialog.ClearActiveSessionCodes();
+                // Reset static room/session state so reopening a world never inherits a stale Online HUD
+                // or Client role after Rust's NetworkRuntime was torn down to Offline.
+                SetActiveRoom(false, string.Empty);
+                IsHost = false;
+                LocalPlayerId = 0;
+                MultiplayerMenuDialog.ClearActiveSessionCodes();
+            }
+
             m_soloWalDirty = false;
             m_soloWalFlushTimer = 0f;
 
@@ -1502,6 +1524,16 @@ namespace Game
                     }
                     BroadcastHostWorldInfo(Project);
                 }
+
+                if (IsLanDirectMode)
+                {
+                    m_lanBeaconRefreshTimer += dt;
+                    if (m_lanBeaconRefreshTimer >= 3.0f)
+                    {
+                        m_lanBeaconRefreshTimer = 0f;
+                        RefreshLanHostBeaconMetadata();
+                    }
+                }
             }
 
             // Polling 'M' here as well used to stack a second menu on top of the ModLoader's on every press.
@@ -1515,19 +1547,29 @@ namespace Game
             // Quick Debug Hotkeys
             if (!textBoxFocused && Keyboard.IsKeyDownOnce(Key.F8))
             {
-                NativeBridge.StartNetwork(NetworkMode.Host, 28910, null, 0);
-                SetActiveRoom(true, "LAN:28910");
                 ComponentPlayer lp = m_subsystemPlayers?.PlayersData.Count > 0 ? m_subsystemPlayers.PlayersData[0].ComponentPlayer : null;
-                lp?.ComponentGui?.DisplaySmallMessage("[SC2] MODO HOST ACTIVO (Puerto LAN 28910)", Color.White, false, false);
-                Log.Information("[SC2-NetCore] Host started via F8 on port 28910");
+                if (StartLanDirectHost(DefaultLanPort, out string localEp, out string lanErr))
+                {
+                    lp?.ComponentGui?.DisplaySmallMessage($"[SC2] HOST LAN ACTIVO ({localEp})", Color.White, false, false);
+                    Log.Information($"[SC2-NetCore] Host started via F8 on {localEp}");
+                }
+                else
+                {
+                    lp?.ComponentGui?.DisplaySmallMessage($"[SC2] {lanErr}", Color.Red, false, false);
+                }
             }
             else if (!textBoxFocused && Keyboard.IsKeyDownOnce(Key.F9))
             {
-                NativeBridge.StartNetwork(NetworkMode.Client, 0, "127.0.0.1", 28910);
-                SetActiveRoom(false, "LAN:28910");
                 ComponentPlayer lp = m_subsystemPlayers?.PlayersData.Count > 0 ? m_subsystemPlayers.PlayersData[0].ComponentPlayer : null;
-                lp?.ComponentGui?.DisplaySmallMessage("[SC2] CONECTANDO A HOST LOCAL (127.0.0.1:28910)...", Color.White, false, false);
-                Log.Information("[SC2-NetCore] Client started via F9 connecting to 127.0.0.1:28910");
+                if (StartLanDirectClient($"127.0.0.1:{DefaultLanPort}", out string normEp, out string lanErr))
+                {
+                    lp?.ComponentGui?.DisplaySmallMessage($"[SC2] CONECTANDO A HOST LOCAL ({normEp})...", Color.White, false, false);
+                    Log.Information($"[SC2-NetCore] Client started via F9 connecting to {normEp}");
+                }
+                else
+                {
+                    lp?.ComponentGui?.DisplaySmallMessage($"[SC2] {lanErr}", Color.Red, false, false);
+                }
             }
             else if (!textBoxFocused && Keyboard.IsKeyDownOnce(Key.F10))
             {
@@ -1535,6 +1577,11 @@ namespace Game
                 NativeBridge.ConnectPlayit("127.0.0.1:28910");
                 ComponentPlayer lp = m_subsystemPlayers?.PlayersData.Count > 0 ? m_subsystemPlayers.PlayersData[0].ComponentPlayer : null;
                 lp?.ComponentGui?.DisplaySmallMessage("[SC2] Conectando via Playit loopback...", Color.White, false, false);
+            }
+
+            if (!NativeBridge.IsNativeCoreReady)
+            {
+                return;
             }
 
             // 1. Gather local player state

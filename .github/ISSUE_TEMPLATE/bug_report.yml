@@ -27,7 +27,7 @@ body:
     attributes:
       label: Versión de SC2-NetCore
       description: Versión visible en el menú Multijugador o modinfo.json.
-      placeholder: "1.0.0-beta.1"
+      placeholder: "1.0.0-beta.2"
     validations:
       required: true
 

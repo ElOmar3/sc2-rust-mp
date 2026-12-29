@@ -46,27 +46,49 @@ impl std::error::Error for PlayitError {}
 
 /// Resolves an endpoint string (e.g., "147.185.221.20:54321", "example.at.ply.gg:54321", or "localhost:28915")
 /// to a valid `SocketAddrV4`. If no port is specified, defaults to `DEFAULT_PLAYIT_LOCAL_PORT` (28910).
+/// Tolerates stray whitespace around `:` or `.` commonly inserted by mobile soft keyboards.
 pub fn resolve_playit_endpoint(endpoint_str: &str) -> Result<SocketAddrV4, PlayitError> {
     let trimmed = endpoint_str.trim();
     if trimmed.is_empty() {
         return Err(PlayitError::InvalidFormat);
     }
 
-    let (host, port): (&str, u16) = match trimmed.rfind(':') {
+    let (raw_host, port): (&str, u16) = match trimmed.rfind(':') {
         Some(idx) => {
-            let h = &trimmed[..idx];
-            let p_str = &trimmed[idx + 1..];
+            let h = trimmed[..idx].trim();
+            let p_str = trimmed[idx + 1..].trim();
             let p: u16 = p_str.parse().map_err(|_| PlayitError::InvalidFormat)?;
+            if p == 0 {
+                return Err(PlayitError::InvalidFormat);
+            }
             (h, p)
         }
         None => (trimmed, DEFAULT_PLAYIT_LOCAL_PORT),
     };
 
-    if host.is_empty() {
+    // Android soft keyboards (Gboard/Samsung) often auto-insert spaces after dots in IPv4s
+    // (e.g. "192. 168. 1. 5"). Compact whitespace only when the host looks like an IPv4 address.
+    let compact_host: String = if raw_host
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '.' || c.is_whitespace())
+    {
+        raw_host.chars().filter(|c| !c.is_whitespace()).collect()
+    } else {
+        raw_host.to_string()
+    };
+    if compact_host.is_empty()
+        || compact_host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err(PlayitError::InvalidFormat);
     }
 
-    let iter = (host, port)
+    if let Ok(ip) = compact_host.parse::<Ipv4Addr>() {
+        return Ok(SocketAddrV4::new(ip, port));
+    }
+
+    let iter = (compact_host.as_str(), port)
         .to_socket_addrs()
         .map_err(|_| PlayitError::ResolutionFailed)?;
 
@@ -94,8 +116,14 @@ pub fn encode_socket_addr_to_smart_code(addr: &SocketAddrV4) -> String {
 /// Supports:
 /// - Canonical 16-character format: `PLY-93B9DD14D431` (case-insensitive prefix `PLY-` or `ply-`).
 /// - Raw 12-character hex format: `93B9DD14D431`.
+///
+/// Strips stray whitespace/newlines that mobile keyboards or clipboard paste may inject.
 pub fn decode_playit_smart_code(code: &str) -> Result<SocketAddrV4, PlayitError> {
-    let trimmed = code.trim();
+    let compact: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    let trimmed = compact.as_str();
 
     let hex_part = if trimmed.len() == SMART_CODE_LEN {
         if !trimmed[..4].eq_ignore_ascii_case("ply-") {
@@ -133,7 +161,11 @@ fn decode_hex_nibble(byte: u8) -> Result<u8, PlayitError> {
 
 /// Resolves a domain/IP or validates an existing smart code, and returns the canonical Smart Code.
 pub fn encode_endpoint_to_smart_code(endpoint_str: &str) -> Result<String, PlayitError> {
-    let trimmed = endpoint_str.trim();
+    let compact: String = endpoint_str
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    let trimmed = compact.as_str();
     if trimmed.is_empty() {
         return Err(PlayitError::InvalidFormat);
     }
@@ -146,19 +178,23 @@ pub fn encode_endpoint_to_smart_code(endpoint_str: &str) -> Result<String, Playi
         return Ok(encode_socket_addr_to_smart_code(&addr));
     }
 
-    let addr = resolve_playit_endpoint(trimmed)?;
+    let addr = resolve_playit_endpoint(endpoint_str)?;
     Ok(encode_socket_addr_to_smart_code(&addr))
 }
 
 /// Universal resolver: accepts either a Smart Code (`PLY-XXXXXXXXXXXX`), an IP:port, or a DNS domain:port.
 pub fn resolve_or_decode(input: &str) -> Result<SocketAddrV4, PlayitError> {
-    let trimmed = input.trim();
+    let compact: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    let trimmed = compact.as_str();
     if (trimmed.len() == SMART_CODE_LEN && trimmed[..4].eq_ignore_ascii_case("ply-"))
         || (trimmed.len() == 12 && trimmed.chars().all(|c| c.is_ascii_hexdigit()))
     {
         decode_playit_smart_code(trimmed)
     } else {
-        resolve_playit_endpoint(trimmed)
+        resolve_playit_endpoint(input)
     }
 }
 

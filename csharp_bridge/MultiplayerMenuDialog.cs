@@ -20,6 +20,14 @@ namespace Game
     /// </summary>
     public class MultiplayerMenuDialog : Dialog
     {
+        private enum PendingConnectionKind
+        {
+            None = 0,
+            Relay = 1,
+            LanDirect = 2,
+            Playit = 3
+        }
+
         // Profile, Chat & Touch Teleport controls (Phase 14 / Phase 15.3)
         private readonly ButtonWidget m_nicknameButton;
         private readonly ButtonWidget m_chatButton;
@@ -31,6 +39,22 @@ namespace Game
         private readonly ButtonWidget m_createHostButton;
         private readonly ButtonWidget m_enterRoomCodeButton;
         private readonly ButtonWidget m_joinRoomButton;
+
+        // Direct LAN controls (Wi-Fi / Hotspot + UDP broadcast discovery with manual IP fallback)
+        private readonly LabelWidget m_lanLocalIpLabel;
+        private readonly ButtonWidget m_hostLanButton;
+        private readonly ButtonWidget m_scanLanButton;
+        private readonly StackPanelWidget m_lanHostsPanel;
+        private readonly ButtonWidget m_enterLanIpButton;
+        private readonly ButtonWidget m_joinLanButton;
+        private readonly List<(string Endpoint, ButtonWidget JoinButton)> m_lanJoinButtons = new();
+        private readonly LanHostEntryFFI[] m_lanPollBuffer = new LanHostEntryFFI[16];
+        private string m_lastLanListSignature = string.Empty;
+        private bool m_lanScanActive;
+        private float m_lanPollTimer;
+        private float m_lanIpRefreshTimer;
+        private string m_detectedLanIp = string.Empty;
+        private string m_detectedLanBroadcasts = string.Empty;
 
         // Playit.gg Serverless controls
         private readonly ButtonWidget m_enterPlayitButton;
@@ -60,9 +84,13 @@ namespace Game
 
         private bool m_isWaitingForHandshake = false;
         private float m_handshakeTimer = 0f;
+        private float m_hostRelayWaitTimer = 0f;
+        private PendingConnectionKind m_pendingConnectionKind = PendingConnectionKind.None;
+        private string m_pendingTargetDisplay = string.Empty;
 
         public static string CurrentRoomCode { get; private set; } = string.Empty;
         public static string CurrentPlayitCode { get; private set; } = string.Empty;
+        public static string CurrentLanEndpoint { get; private set; } = string.Empty;
         public static string RelayServerIp { get; set; } = SubsystemMultiplayerBridge.DefaultWanRelayHost;
         public static ushort RelayServerPort { get; set; } = SubsystemMultiplayerBridge.DefaultRelayPort;
 
@@ -107,6 +135,11 @@ namespace Game
         public MultiplayerMenuDialog()
         {
             SubsystemMultiplayerBridge.EnsureLocalProfileLoaded();
+            if (string.IsNullOrEmpty(CurrentLanEndpoint) && !string.IsNullOrEmpty(SubsystemMultiplayerBridge.LastLanEndpoint))
+            {
+                CurrentLanEndpoint = SubsystemMultiplayerBridge.LastLanEndpoint;
+            }
+            SubsystemMultiplayerBridge.DetectLocalLanNetwork(out m_detectedLanIp, out m_detectedLanBroadcasts);
 
             bool isAndroid = OperatingSystem.IsAndroid();
             Vector2 rootSize = ScreensManager.RootWidget != null ? ScreensManager.RootWidget.ActualSize : Vector2.Zero;
@@ -309,15 +342,91 @@ namespace Game
             stack.Children.Add(relayButtonsRow);
 
             // =================================================================
-            // SECCIÓN 2: MODO PLAYIT.GG (TÚNEL DIRECTO SERVERLESS)
+            // SECCIÓN 2: MODO LAN DIRECTO (WI-FI / HOTSPOT SIN RELAY)
             // =================================================================
-            var playitSectionLabel = new LabelWidget
+            var lanSectionLabel = new LabelWidget
             {
-                Text = "--- Modo 2: Playit.gg (Smart Code) ---",
+                Text = "--- Modo 2: LAN Directo (Wi-Fi / Hotspot) ---",
                 HorizontalAlignment = WidgetAlignment.Center,
                 ClampToBounds = true,
                 FontScale = 0.88f,
-                Margin = new Vector2(0f, 4f)
+                Margin = new Vector2(0f, 5f)
+            };
+            stack.Children.Add(lanSectionLabel);
+
+            m_lanLocalIpLabel = new LabelWidget
+            {
+                Text = GetLocalLanIpLabelText(),
+                HorizontalAlignment = WidgetAlignment.Center,
+                ClampToBounds = true,
+                Ellipsis = true,
+                MaxLines = 1,
+                FontScale = 0.82f,
+                Color = string.IsNullOrEmpty(m_detectedLanIp) ? Color.Yellow : Color.Cyan,
+                Margin = new Vector2(0f, 2f)
+            };
+            stack.Children.Add(m_lanLocalIpLabel);
+
+            var lanPrimaryRow = new StackPanelWidget
+            {
+                Direction = LayoutDirection.Horizontal,
+                HorizontalAlignment = WidgetAlignment.Center,
+                ClampToBounds = true,
+                Margin = new Vector2(0f, 2f)
+            };
+
+            m_hostLanButton = CreateMenuButton(
+                "Hostear LAN",
+                halfW,
+                btnH,
+                Vector2.Zero,
+                fontScale: 0.86f);
+            lanPrimaryRow.Children.Add(m_hostLanButton);
+
+            m_scanLanButton = CreateMenuButton(
+                "Buscar LAN",
+                halfW,
+                btnH,
+                new Vector2(8f, 0f),
+                fontScale: 0.86f);
+            lanPrimaryRow.Children.Add(m_scanLanButton);
+            stack.Children.Add(lanPrimaryRow);
+
+            m_lanHostsPanel = new StackPanelWidget
+            {
+                Direction = LayoutDirection.Vertical,
+                HorizontalAlignment = WidgetAlignment.Center,
+                ClampToBounds = true,
+                Margin = new Vector2(0f, 2f)
+            };
+            stack.Children.Add(m_lanHostsPanel);
+
+            m_enterLanIpButton = CreateMenuButton(
+                GetLanEndpointButtonText(),
+                btnRowFullW,
+                compactBtnH,
+                new Vector2(0f, 2f),
+                fontScale: 0.84f);
+            stack.Children.Add(m_enterLanIpButton);
+
+            m_joinLanButton = CreateMenuButton(
+                "Unirse por IP LAN",
+                btnRowFullW,
+                btnH,
+                new Vector2(0f, 2f),
+                fontScale: 0.86f);
+            stack.Children.Add(m_joinLanButton);
+
+            // =================================================================
+            // SECCIÓN 3: MODO PLAYIT.GG (TÚNEL DIRECTO SERVERLESS)
+            // =================================================================
+            var playitSectionLabel = new LabelWidget
+            {
+                Text = "--- Modo 3: Playit.gg (Smart Code) ---",
+                HorizontalAlignment = WidgetAlignment.Center,
+                ClampToBounds = true,
+                FontScale = 0.88f,
+                Margin = new Vector2(0f, 5f)
             };
             stack.Children.Add(playitSectionLabel);
 
@@ -459,7 +568,38 @@ namespace Game
             canvas.Children.Add(rootStack);
             Children.Add(canvas);
 
+            if (NativeBridge.IsNativeCoreReady && !SubsystemMultiplayerBridge.IsRoomActive)
+            {
+                StartOrRefreshLanScan();
+            }
+            RefreshLanHostsPanel();
             RefreshRosterPanel();
+        }
+
+        private void CloseDialogCleanly()
+        {
+            StopLanScanIfActive();
+            DialogsManager.HideDialog(this);
+        }
+
+        private void StartOrRefreshLanScan()
+        {
+            if (!NativeBridge.IsNativeCoreReady) return;
+            SubsystemMultiplayerBridge.DetectLocalLanNetwork(out m_detectedLanIp, out m_detectedLanBroadcasts);
+            m_lanLocalIpLabel.Text = GetLocalLanIpLabelText();
+            m_lanLocalIpLabel.Color = string.IsNullOrEmpty(m_detectedLanIp) ? Color.Yellow : Color.Cyan;
+            m_lanScanActive = NativeBridge.LanStartScan(m_detectedLanBroadcasts);
+            m_lanPollTimer = 0.5f;
+            m_lastLanListSignature = string.Empty;
+        }
+
+        private void StopLanScanIfActive()
+        {
+            if (m_lanScanActive)
+            {
+                m_lanScanActive = false;
+                NativeBridge.LanStopScan();
+            }
         }
 
         public override void Update()
@@ -488,6 +628,40 @@ namespace Game
                 }
             }
 
+            if (!NativeBridge.IsNativeCoreReady)
+            {
+                string err = string.IsNullOrEmpty(NativeBridge.LastNativeLoadError)
+                    ? "No se pudo cargar el nucleo nativo (libsc_net_core)."
+                    : NativeBridge.LastNativeLoadError;
+                m_statusLabel.Text = $"Error motor nativo:\n{TruncateLabel(err, 90)}";
+                m_statusLabel.Color = Color.Red;
+                if (Window.IsActive && m_closeButton.IsClicked)
+                {
+                    CloseDialogCleanly();
+                }
+                return;
+            }
+
+            // Periodically poll LAN discovery results and refresh local IP while menu is open
+            m_lanIpRefreshTimer += 0.016f;
+            if (m_lanIpRefreshTimer >= 5.0f)
+            {
+                m_lanIpRefreshTimer = 0f;
+                SubsystemMultiplayerBridge.DetectLocalLanNetwork(out m_detectedLanIp, out m_detectedLanBroadcasts);
+                m_lanLocalIpLabel.Text = GetLocalLanIpLabelText();
+                m_lanLocalIpLabel.Color = string.IsNullOrEmpty(m_detectedLanIp) ? Color.Yellow : Color.Cyan;
+            }
+
+            if (m_lanScanActive)
+            {
+                m_lanPollTimer += 0.016f;
+                if (m_lanPollTimer >= 0.45f)
+                {
+                    m_lanPollTimer = 0f;
+                    RefreshLanHostsPanel();
+                }
+            }
+
             if (m_isWaitingForHandshake)
             {
                 m_handshakeTimer += 0.016f;
@@ -501,12 +675,32 @@ namespace Game
 
                 if (m_handshakeTimer > 15f)
                 {
-                    // status 0 means our own RoomRegister never got a PeerInfo back, which is a dead or
-                    // unreachable Relay Hub, not a Host that forgot to open its world.
-                    NativeBridge.GetNetworkStats(out _, out _, out byte relayStatus);
-                    m_statusLabel.Text = relayStatus == 0
-                        ? $"Sala {CurrentRoomCode}: el Relay {RelayServerIp}:{RelayServerPort} no responde.\nLevanta sc_relay_server e intentelo de nuevo."
-                        : $"Conectado a Sala {CurrentRoomCode}.\nEsperando que el Host abra su partida...";
+                    NativeBridge.GetNetworkStats(out _, out uint waitPeers, out byte netStatus);
+                    string lastNativeErr = NativeBridge.GetLastNativeError();
+                    if (m_pendingConnectionKind == PendingConnectionKind.LanDirect)
+                    {
+                        if (netStatus == 0 && waitPeers == 0)
+                        {
+                            string errSuffix = string.IsNullOrEmpty(lastNativeErr) ? string.Empty : $" ({TruncateLabel(lastNativeErr, 48)})";
+                            m_statusLabel.Text = $"Sin respuesta LAN de {m_pendingTargetDisplay}{errSuffix}.\nMismo Wi-Fi/Hotspot + Hostear LAN + entrar al mundo.";
+                        }
+                        else
+                        {
+                            m_statusLabel.Text = $"Conectado a Host LAN {m_pendingTargetDisplay}.\nEsperando que el Host abra su partida...";
+                        }
+                    }
+                    else if (m_pendingConnectionKind == PendingConnectionKind.Playit)
+                    {
+                        m_statusLabel.Text = (netStatus == 0 && waitPeers == 0)
+                            ? $"Sin respuesta Playit de {TruncateLabel(m_pendingTargetDisplay, 28)}.\nVerifica el tunel Playit y que el Host este activo."
+                            : $"Conectado via Playit.\nEsperando que el Host abra su partida...";
+                    }
+                    else
+                    {
+                        m_statusLabel.Text = netStatus == 0
+                            ? $"Sala {CurrentRoomCode}: el Relay {RelayServerIp}:{RelayServerPort} no responde.\nPara Wi-Fi local usa 'Modo 2: LAN Directo'."
+                            : $"Conectado a Sala {CurrentRoomCode}.\nEsperando que el Host abra su partida...";
+                    }
                     m_statusLabel.Color = Color.Yellow;
                 }
             }
@@ -514,7 +708,27 @@ namespace Game
             {
                 SubsystemMultiplayerBridge.SyncActiveRoomCodeFromNative();
                 NativeBridge.GetNetworkStats(out uint ping, out uint peers, out byte status);
-                if (!string.IsNullOrEmpty(CurrentRoomCode))
+                if (SubsystemMultiplayerBridge.IsLanDirectMode && SubsystemMultiplayerBridge.IsRoomActive)
+                {
+                    string lanLabel = string.IsNullOrEmpty(m_detectedLanIp)
+                        ? $"LAN:{SubsystemMultiplayerBridge.ActiveLanPort}"
+                        : $"{m_detectedLanIp}:{SubsystemMultiplayerBridge.ActiveLanPort}";
+                    if (SubsystemMultiplayerBridge.IsHost)
+                    {
+                        m_statusLabel.Text = peers > 0
+                            ? $"Host LAN Activo: {lanLabel} (Peers: {peers}, Ping: {ping}ms)"
+                            : (GameManager.Project != null
+                                ? $"Host LAN Activo: {lanLabel} (esperando jugadores...)"
+                                : $"Host LAN Activo: {lanLabel}\nEntra a tu mundo en 'Jugar'");
+                        m_statusLabel.Color = Color.LightGreen;
+                    }
+                    else if (peers > 0 || status == 1)
+                    {
+                        m_statusLabel.Text = $"Conectado por LAN (Ping: {ping}ms)";
+                        m_statusLabel.Color = Color.LightGreen;
+                    }
+                }
+                else if (!string.IsNullOrEmpty(CurrentRoomCode))
                 {
                     if (status == 3 && SubsystemMultiplayerBridge.IsHost)
                     {
@@ -523,13 +737,24 @@ namespace Game
                     }
                     else if (status == 1 || peers > 0)
                     {
+                        m_hostRelayWaitTimer = 0f;
                         m_statusLabel.Text = $"Sala Activa: {CurrentRoomCode} (Ping: {ping}ms, Peers: {peers})";
                         m_statusLabel.Color = Color.LightGreen;
                     }
                     else if (status == 2)
                     {
+                        m_hostRelayWaitTimer = 0f;
                         m_statusLabel.Text = $"Conectado via Relay {CurrentRoomCode} (Ping: {ping}ms)";
                         m_statusLabel.Color = Color.LightGreen;
+                    }
+                    else if (status == 0 && SubsystemMultiplayerBridge.IsHost)
+                    {
+                        m_hostRelayWaitTimer += 0.016f;
+                        if (m_hostRelayWaitTimer > 8f)
+                        {
+                            m_statusLabel.Text = $"El Relay {RelayServerIp}:{RelayServerPort} no responde.\nEn Wi-Fi local usa 'Modo 2: LAN Directo'.";
+                            m_statusLabel.Color = Color.Orange;
+                        }
                     }
                 }
             }
@@ -539,6 +764,8 @@ namespace Game
             m_relayEndpointButton.Text = GetRelayEndpointButtonText();
             m_relayModeToggleButton.Text = GetRelayModeToggleButtonText();
             m_enterRoomCodeButton.Text = GetRoomCodeButtonText();
+            m_enterLanIpButton.Text = GetLanEndpointButtonText();
+            m_scanLanButton.Text = m_lanScanActive ? "Actualizar LAN" : "Buscar LAN";
             m_enterPlayitButton.Text = GetPlayitButtonText();
             m_pvpToggleButton.Text = GetPvpButtonText();
             m_gameModeToggleButton.Text = GetGameModeButtonText();
@@ -548,6 +775,18 @@ namespace Game
 
             // Never fire menu button clicks (especially Cerrar Sala / Expulsar) while window lacks OS focus.
             if (!Window.IsActive) return;
+
+            // Check 1-tap discovered LAN host join buttons
+            for (int i = 0; i < m_lanJoinButtons.Count; i++)
+            {
+                if (m_lanJoinButtons[i].JoinButton.IsClicked)
+                {
+                    CurrentLanEndpoint = m_lanJoinButtons[i].Endpoint;
+                    m_enterLanIpButton.Text = GetLanEndpointButtonText();
+                    OnJoinLanClicked();
+                    return;
+                }
+            }
 
             // Check per-client Kick buttons (Host only)
             for (int i = 0; i < m_kickButtons.Count; i++)
@@ -604,7 +843,7 @@ namespace Game
                 }
                 else
                 {
-                    DialogsManager.HideDialog(this);
+                    CloseDialogCleanly();
                     SubsystemMultiplayerBridge.OpenChatInputDialog();
                 }
             }
@@ -612,7 +851,7 @@ namespace Game
             {
                 if (SubsystemMultiplayerBridge.TryTeleportLocalPlayerToFriendOrHost(out string tpMsg))
                 {
-                    DialogsManager.HideDialog(this);
+                    CloseDialogCleanly();
                 }
                 else
                 {
@@ -631,9 +870,9 @@ namespace Game
                     m_relayEndpointButton.Text = GetRelayEndpointButtonText();
                     m_relayModeToggleButton.Text = GetRelayModeToggleButtonText();
                     m_statusLabel.Text = isLocal
-                        ? $"Relay cambiado a Local: {activeEndpoint}"
-                        : $"Relay cambiado a WAN: {activeEndpoint}";
-                    m_statusLabel.Color = isLocal ? Color.LightGreen : Color.Cyan;
+                        ? $"Relay propio activo: {activeEndpoint} (requiere sc_relay_server)"
+                        : $"Relay WAN activo: {activeEndpoint}";
+                    m_statusLabel.Color = isLocal ? Color.Yellow : Color.Cyan;
                 }
                 else
                 {
@@ -671,6 +910,46 @@ namespace Game
             else if (m_joinRoomButton.IsClicked)
             {
                 OnJoinRoomClicked();
+            }
+            else if (m_hostLanButton.IsClicked)
+            {
+                OnHostLanClicked();
+            }
+            else if (m_scanLanButton.IsClicked)
+            {
+                StartOrRefreshLanScan();
+                RefreshLanHostsPanel();
+                m_statusLabel.Text = "Buscando partidas LAN en Wi-Fi / Hotspot...";
+                m_statusLabel.Color = Color.Cyan;
+            }
+            else if (m_enterLanIpButton.IsClicked)
+            {
+                string initialLan = !string.IsNullOrEmpty(CurrentLanEndpoint)
+                    ? CurrentLanEndpoint
+                    : (!string.IsNullOrEmpty(m_detectedLanIp) ? $"{m_detectedLanIp}:{SubsystemMultiplayerBridge.DefaultLanPort}" : "192.168.1.50:28910");
+                TextBoxDialog dlg = new("IP LAN del Host (ej. 192.168.1.50:28910)", initialLan, 64, raw =>
+                {
+                    if (string.IsNullOrWhiteSpace(raw)) return;
+                    if (SubsystemMultiplayerBridge.TryParseLanEndpoint(raw, out _, out _, out string norm, out string err))
+                    {
+                        CurrentLanEndpoint = norm;
+                        SubsystemMultiplayerBridge.SaveLastLanEndpoint(norm);
+                        m_enterLanIpButton.Text = GetLanEndpointButtonText();
+                        m_statusLabel.Text = $"IP LAN lista: {norm}";
+                        m_statusLabel.Color = Color.Cyan;
+                    }
+                    else
+                    {
+                        m_statusLabel.Text = err;
+                        m_statusLabel.Color = Color.Red;
+                    }
+                });
+                DialogsManager.ShowDialog(null, dlg);
+                SubsystemMultiplayerBridge.TryOpenTouchVirtualKeyboard(dlg);
+            }
+            else if (m_joinLanButton.IsClicked)
+            {
+                OnJoinLanClicked();
             }
             else if (m_enterPlayitButton.IsClicked)
             {
@@ -771,7 +1050,55 @@ namespace Game
             }
             else if (m_closeButton.IsClicked)
             {
-                DialogsManager.HideDialog(this);
+                CloseDialogCleanly();
+            }
+        }
+
+        private void RefreshLanHostsPanel()
+        {
+            int count = m_lanScanActive ? NativeBridge.LanPollHosts(m_lanPollBuffer) : 0;
+            StringBuilder sig = new();
+            sig.Append(m_lanScanActive ? '1' : '0').Append('|').Append(count).Append('|');
+            for (int i = 0; i < count; i++)
+            {
+                LanHostEntryFFI e = m_lanPollBuffer[i];
+                sig.Append(e.Ipv4Be).Append(':').Append(e.Port).Append(':')
+                   .Append(e.PlayerCount).Append(':').Append(e.GetHostName()).Append(':').Append(e.GetWorldName()).Append(';');
+            }
+            string sigStr = sig.ToString();
+            if (sigStr == m_lastLanListSignature) return;
+            m_lastLanListSignature = sigStr;
+
+            m_lanHostsPanel.Children.Clear();
+            m_lanJoinButtons.Clear();
+
+            if (count == 0)
+            {
+                m_lanHostsPanel.Children.Add(new LabelWidget
+                {
+                    Text = m_lanScanActive
+                        ? "Sin partidas LAN detectadas (o ingresa IP manual abajo)"
+                        : "Toca 'Buscar LAN' o ingresa la IP del Host",
+                    HorizontalAlignment = WidgetAlignment.Center,
+                    ClampToBounds = true,
+                    FontScale = 0.78f,
+                    Color = Color.Gray,
+                    Margin = new Vector2(0f, 2f)
+                });
+                return;
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                LanHostEntryFFI e = m_lanPollBuffer[i];
+                string ep = $"{e.GetIpAddressString()}:{e.Port}";
+                string label = $"Unirse: {TruncateLabel(e.GetHostName(), 12)} - {TruncateLabel(e.GetWorldName(), 12)} ({e.PlayerCount}/{e.MaxPlayers}) [{e.GetIpAddressString()}]";
+                var joinBtn = CreateMenuButton(label, 460f, 36f, new Vector2(0f, 2f), fontScale: 0.78f);
+                joinBtn.CenterColor = new Color(24, 118, 72, 235);
+                joinBtn.BevelColor = new Color(70, 210, 130, 255);
+                joinBtn.Color = Color.White;
+                m_lanHostsPanel.Children.Add(joinBtn);
+                m_lanJoinButtons.Add((ep, joinBtn));
             }
         }
 
@@ -935,6 +1262,10 @@ namespace Game
 
         private static string GetInitialStatusText()
         {
+            if (SubsystemMultiplayerBridge.IsLanDirectMode && SubsystemMultiplayerBridge.IsRoomActive)
+                return SubsystemMultiplayerBridge.IsHost
+                    ? $"Host LAN Activo (:{SubsystemMultiplayerBridge.ActiveLanPort})"
+                    : $"LAN Activo: {TruncateLabel(CurrentLanEndpoint, 28)}";
             if (!string.IsNullOrEmpty(CurrentPlayitCode))
                 return $"Playit Activo: {TruncateLabel(CurrentPlayitCode, 28)}";
             if (!string.IsNullOrEmpty(CurrentRoomCode))
@@ -950,7 +1281,21 @@ namespace Game
 
         private static string GetRelayModeToggleButtonText()
         {
-            return SubsystemMultiplayerBridge.IsUsingLocalRelay ? "Cambiar a Relay WAN" : "Usar Relay Local";
+            return SubsystemMultiplayerBridge.IsUsingLocalRelay ? "Cambiar a Relay WAN" : "Relay Propio (Local)";
+        }
+
+        private string GetLocalLanIpLabelText()
+        {
+            return string.IsNullOrEmpty(m_detectedLanIp)
+                ? "Tu IP LAN: No detectada (conecta Wi-Fi o Hotspot)"
+                : $"Tu IP LAN: {m_detectedLanIp}:{SubsystemMultiplayerBridge.DefaultLanPort}";
+        }
+
+        private static string GetLanEndpointButtonText()
+        {
+            return string.IsNullOrEmpty(CurrentLanEndpoint)
+                ? "IP LAN: [ Toca para escribir IP ]"
+                : $"IP LAN: {TruncateLabel(CurrentLanEndpoint, 30)}";
         }
 
         private static string GetUpdateNowButtonText()
@@ -984,11 +1329,7 @@ namespace Game
 
         private void OpenRelayEndpointInputDialog()
         {
-            string initial = SubsystemMultiplayerBridge.IsUsingLocalRelay
-                ? (!string.IsNullOrEmpty(SubsystemMultiplayerBridge.LastWanRelayEndpoint)
-                    ? SubsystemMultiplayerBridge.LastWanRelayEndpoint
-                    : SubsystemMultiplayerBridge.DefaultWanRelayEndpoint)
-                : SubsystemMultiplayerBridge.LocalRelayEndpoint;
+            string initial = SubsystemMultiplayerBridge.LocalRelayEndpoint;
             TextBoxDialog dlg = new("Relay Host/IP:Puerto (ej. relay.laniatek.online:28900)", initial, 96, raw =>
             {
                 if (string.IsNullOrWhiteSpace(raw)) return;
@@ -997,7 +1338,7 @@ namespace Game
                     m_relayEndpointButton.Text = GetRelayEndpointButtonText();
                     m_relayModeToggleButton.Text = GetRelayModeToggleButtonText();
                     m_statusLabel.Text = $"Relay guardado: {normalized}";
-                    m_statusLabel.Color = SubsystemMultiplayerBridge.IsUsingLocalRelay ? Color.LightGreen : Color.Cyan;
+                    m_statusLabel.Color = SubsystemMultiplayerBridge.IsUsingLocalRelay ? Color.Yellow : Color.Cyan;
                 }
                 else
                 {
@@ -1011,17 +1352,25 @@ namespace Game
 
         private void OnCreateHostClicked()
         {
+            StopLanScanIfActive();
+            SubsystemMultiplayerBridge.StopLanHostBeacon();
             CurrentRoomCode = GenerateRoomCode();
             m_enterRoomCodeButton.Text = $"Codigo: {CurrentRoomCode}";
+            m_hostRelayWaitTimer = 0f;
+            m_pendingConnectionKind = PendingConnectionKind.Relay;
+            m_pendingTargetDisplay = $"{RelayServerIp}:{RelayServerPort}";
             Log.Information($"[SC2-NetCore] Creating Host room '{CurrentRoomCode}' via Relay {RelayServerIp}:{RelayServerPort}...");
             int res = NativeBridge.JoinOrHostRoom(NetworkMode.Host, 0, RelayServerIp, RelayServerPort, CurrentRoomCode);
             if (res != 0)
             {
+                string nativeErr = NativeBridge.GetLastNativeError();
                 CurrentRoomCode = string.Empty;
                 m_enterRoomCodeButton.Text = "Codigo: [ Toca para escribir ]";
-                m_statusLabel.Text = $"Error al resolver/conectar Relay {RelayServerIp}:{RelayServerPort}";
+                m_statusLabel.Text = string.IsNullOrEmpty(nativeErr)
+                    ? $"Error al resolver/conectar Relay {RelayServerIp}:{RelayServerPort}"
+                    : $"Error Relay: {TruncateLabel(nativeErr, 72)}";
                 m_statusLabel.Color = Color.Red;
-                Log.Warning($"[SC2-NetCore] Failed to start Host room via Relay {RelayServerIp}:{RelayServerPort} (code={res}).");
+                Log.Warning($"[SC2-NetCore] Failed to start Host room via Relay {RelayServerIp}:{RelayServerPort} (code={res}, err='{nativeErr}').");
                 return;
             }
             SubsystemMultiplayerBridge.SetActiveRoom(true, CurrentRoomCode);
@@ -1042,16 +1391,23 @@ namespace Game
             string normalized = NormalizeRoomCode(CurrentRoomCode);
             if (!string.IsNullOrEmpty(normalized))
             {
+                StopLanScanIfActive();
+                SubsystemMultiplayerBridge.StopLanHostBeacon();
                 CurrentRoomCode = normalized;
                 m_enterRoomCodeButton.Text = $"Codigo: {CurrentRoomCode}";
+                m_pendingConnectionKind = PendingConnectionKind.Relay;
+                m_pendingTargetDisplay = $"{RelayServerIp}:{RelayServerPort}";
                 Log.Information($"[SC2-NetCore] Joining room '{CurrentRoomCode}' via Relay {RelayServerIp}:{RelayServerPort}...");
                 int res = NativeBridge.JoinOrHostRoom(NetworkMode.Client, 0, RelayServerIp, RelayServerPort, CurrentRoomCode);
                 if (res != 0)
                 {
+                    string nativeErr = NativeBridge.GetLastNativeError();
                     m_isWaitingForHandshake = false;
-                    m_statusLabel.Text = $"Error al resolver/conectar Relay {RelayServerIp}:{RelayServerPort}";
+                    m_statusLabel.Text = string.IsNullOrEmpty(nativeErr)
+                        ? $"Error al resolver/conectar Relay {RelayServerIp}:{RelayServerPort}"
+                        : $"Error Relay: {TruncateLabel(nativeErr, 72)}";
                     m_statusLabel.Color = Color.Red;
-                    Log.Warning($"[SC2-NetCore] Failed to join room via Relay {RelayServerIp}:{RelayServerPort} (code={res}).");
+                    Log.Warning($"[SC2-NetCore] Failed to join room via Relay {RelayServerIp}:{RelayServerPort} (code={res}, err='{nativeErr}').");
                     return;
                 }
                 SubsystemMultiplayerBridge.SetActiveRoom(false, CurrentRoomCode);
@@ -1067,6 +1423,64 @@ namespace Game
             }
         }
 
+        private void OnHostLanClicked()
+        {
+            StopLanScanIfActive();
+            CurrentRoomCode = string.Empty;
+            CurrentPlayitCode = string.Empty;
+            m_isWaitingForHandshake = false;
+            m_pendingConnectionKind = PendingConnectionKind.LanDirect;
+
+            if (SubsystemMultiplayerBridge.StartLanDirectHost(
+                SubsystemMultiplayerBridge.DefaultLanPort,
+                out string localEp,
+                out string error))
+            {
+                SubsystemMultiplayerBridge.DetectLocalLanNetwork(out m_detectedLanIp, out m_detectedLanBroadcasts);
+                m_lanLocalIpLabel.Text = GetLocalLanIpLabelText();
+                m_lanLocalIpLabel.Color = Color.LightGreen;
+                m_statusLabel.Text = GameManager.Project != null
+                    ? $"Host LAN activo: {localEp}\nTransmitiendo mundo en Wi-Fi..."
+                    : $"Host LAN activo: {localEp}\nEntra a tu mundo en 'Jugar'";
+                m_statusLabel.Color = Color.LightGreen;
+            }
+            else
+            {
+                m_statusLabel.Text = error;
+                m_statusLabel.Color = Color.Red;
+            }
+        }
+
+        private void OnJoinLanClicked()
+        {
+            if (string.IsNullOrWhiteSpace(CurrentLanEndpoint))
+            {
+                m_statusLabel.Text = "Toca una partida LAN detectada o escribe la IP del Host.";
+                m_statusLabel.Color = Color.Yellow;
+                return;
+            }
+
+            StopLanScanIfActive();
+            CurrentRoomCode = string.Empty;
+            CurrentPlayitCode = string.Empty;
+            if (!SubsystemMultiplayerBridge.StartLanDirectClient(CurrentLanEndpoint, out string normalizedEp, out string error))
+            {
+                m_isWaitingForHandshake = false;
+                m_statusLabel.Text = error;
+                m_statusLabel.Color = Color.Red;
+                return;
+            }
+
+            CurrentLanEndpoint = normalizedEp;
+            m_enterLanIpButton.Text = GetLanEndpointButtonText();
+            m_pendingConnectionKind = PendingConnectionKind.LanDirect;
+            m_pendingTargetDisplay = normalizedEp;
+            m_isWaitingForHandshake = true;
+            m_handshakeTimer = 0f;
+            m_statusLabel.Text = $"Conectando por LAN a {normalizedEp}...\nEsperando mundo del Host...";
+            m_statusLabel.Color = Color.Yellow;
+        }
+
         private void OnCreatePlayitHostClicked()
         {
             if (string.IsNullOrEmpty(CurrentPlayitCode))
@@ -1075,6 +1489,8 @@ namespace Game
                 return;
             }
 
+            StopLanScanIfActive();
+            SubsystemMultiplayerBridge.StopLanHostBeacon();
             string code = NativeBridge.GeneratePlayitCode(CurrentPlayitCode);
             if (!string.IsNullOrEmpty(code))
             {
@@ -1093,7 +1509,10 @@ namespace Game
             }
             else
             {
-                m_statusLabel.Text = "Error al resolver/iniciar Host con Playit.gg";
+                string nativeErr = NativeBridge.GetLastNativeError();
+                m_statusLabel.Text = string.IsNullOrEmpty(nativeErr)
+                    ? "Error al resolver/iniciar Host con Playit.gg"
+                    : $"Error Playit: {TruncateLabel(nativeErr, 72)}";
                 m_statusLabel.Color = Color.Red;
             }
         }
@@ -1106,22 +1525,33 @@ namespace Game
                 return;
             }
 
+            StopLanScanIfActive();
+            SubsystemMultiplayerBridge.StopLanHostBeacon();
+            int res = NativeBridge.ConnectPlayit(CurrentPlayitCode);
+            if (res != 0)
+            {
+                string nativeErr = NativeBridge.GetLastNativeError();
+                m_isWaitingForHandshake = false;
+                m_statusLabel.Text = string.IsNullOrEmpty(nativeErr)
+                    ? "Error al conectar via Playit.gg"
+                    : $"Error Playit: {TruncateLabel(nativeErr, 72)}";
+                m_statusLabel.Color = Color.Red;
+                return;
+            }
+
             SubsystemMultiplayerBridge.SetActiveRoom(false, CurrentPlayitCode);
+            m_pendingConnectionKind = PendingConnectionKind.Playit;
+            m_pendingTargetDisplay = CurrentPlayitCode;
             m_isWaitingForHandshake = true;
             m_handshakeTimer = 0f;
             m_statusLabel.Text = $"Conectando via Playit a {CurrentPlayitCode}...\nEsperando mundo del Host...";
             m_statusLabel.Color = Color.Yellow;
-            int res = NativeBridge.ConnectPlayit(CurrentPlayitCode);
-            if (res != 0)
-            {
-                m_isWaitingForHandshake = false;
-                m_statusLabel.Text = "Error al conectar via Playit.gg";
-                m_statusLabel.Color = Color.Red;
-            }
         }
 
         private void LaunchClientGame(in WorldHandshakeFFI handshake)
         {
+            StopLanScanIfActive();
+
             // Bypasses Survivalcraft's initial cinematic ship cutscene completely
             SettingsManager.AllowInitialIntro = false;
 
@@ -1131,15 +1561,17 @@ namespace Game
                 seedStr = handshake.SeedInt.ToString();
             }
 
+            string activeTag = !string.IsNullOrEmpty(CurrentRoomCode)
+                ? CurrentRoomCode
+                : (!string.IsNullOrEmpty(CurrentPlayitCode)
+                    ? CurrentPlayitCode
+                    : (!string.IsNullOrEmpty(CurrentLanEndpoint) ? $"LAN:{CurrentLanEndpoint}" : "LAN"));
+
             SubsystemMultiplayerBridge.PendingSpawnHostPosition = new Vector3(handshake.HostX, handshake.HostY, handshake.HostZ);
             SubsystemMultiplayerBridge.CachedHandshake = handshake;
-            SubsystemMultiplayerBridge.SetActiveRoom(false, string.IsNullOrEmpty(CurrentRoomCode) ? CurrentPlayitCode : CurrentRoomCode);
+            SubsystemMultiplayerBridge.SetActiveRoom(false, activeTag);
 
-            if (GameManager.Project != null)
-            {
-                DialogsManager.HideDialog(this);
-                return;
-            }
+            bool switchingFromExistingWorld = GameManager.Project != null;
 
             m_statusLabel.Text = $"¡Mundo recibido!\nCargando partida (Semilla: {handshake.SeedInt})...";
             m_statusLabel.Color = Color.LightGreen;
@@ -1204,8 +1636,21 @@ namespace Game
 
             if (targetWorld != null)
             {
-                Log.Information($"[SC2-NetCore] Transitioning to GameLoading for world '{targetWorld.DirectoryName}'...");
-                ScreensManager.SwitchScreen("GameLoading", targetWorld, null);
+                Log.Information($"[SC2-NetCore] Transitioning to GameLoading for world '{targetWorld.DirectoryName}' (fromExistingWorld={switchingFromExistingWorld})...");
+                if (switchingFromExistingWorld)
+                {
+                    // Preserve active UDP socket & session across the old world's Dispose().
+                    SubsystemMultiplayerBridge.PreserveNetworkAcrossClientWorldSwitch = true;
+                }
+                try
+                {
+                    ScreensManager.SwitchScreen("GameLoading", targetWorld, null);
+                }
+                catch (Exception ex)
+                {
+                    SubsystemMultiplayerBridge.PreserveNetworkAcrossClientWorldSwitch = false;
+                    Log.Error($"[SC2-NetCore] Error transitioning to GameLoading: {ex}");
+                }
             }
             else
             {

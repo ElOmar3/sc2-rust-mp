@@ -9,7 +9,7 @@
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>disable</ImplicitUsings>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
-    <Version>1.0.0-beta.1</Version>
+    <Version>1.0.0-beta.2</Version>
     <Authors>ElOmar3</Authors>
     <Description>SC2-NetCore Authoritative Cross-Platform Multiplayer Engine Bridge for Survivalcraft 2.4 (API 1.9.5.1)</Description>
   </PropertyGroup>

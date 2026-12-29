@@ -365,6 +365,7 @@ fn current_epoch_ms() -> u64 {
 /// Complete standalone network runtime for SC2-NetCore.
 pub struct NetworkRuntime {
     pub mode: NetworkMode,
+    pub bound_port: u16,
     running: Arc<AtomicBool>,
     worker_handle: Option<JoinHandle<()>>,
     pub outgoing_players_tx: Sender<PlayerStateFFI>,
@@ -489,9 +490,10 @@ impl NetworkRuntime {
         let assigned_clone = assigned_stat.clone();
         let active_room_code_clone = active_room_code.clone();
 
-        let worker_handle = if mode != NetworkMode::Offline {
+        let (worker_handle, bound_port) = if mode != NetworkMode::Offline {
             let socket_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, bind_port);
             let socket = UdpSocket::bind(socket_addr)?;
+            let actual_port = socket.local_addr()?.port();
             socket.set_nonblocking(true)?;
 
             let handle = thread::Builder::new()
@@ -536,13 +538,14 @@ impl NetworkRuntime {
                         active_room_code_clone,
                     );
                 })?;
-            Some(handle)
+            (Some(handle), actual_port)
         } else {
-            None
+            (None, 0)
         };
 
         Ok(Self {
             mode,
+            bound_port,
             running,
             worker_handle,
             outgoing_players_tx: out_player_tx,
@@ -586,6 +589,11 @@ impl NetworkRuntime {
             self.connected_peers_count.load(Ordering::Relaxed),
             self.network_status.load(Ordering::Relaxed),
         )
+    }
+
+    /// Actual local UDP port bound by this runtime (`0` when `NetworkMode::Offline`).
+    pub fn local_port(&self) -> u16 {
+        self.bound_port
     }
 
     /// Id this endpoint puts on the wire: 0 for the Host, 1..7 for Relay-assigned clients.
@@ -1428,7 +1436,15 @@ fn udp_worker_loop(
     let mut cached_world_handshake: Option<PacketWorldHandshake> = None;
     let mut last_local_player_state: Option<PlayerStateFFI> = None;
     let mut last_player_tx = Instant::now();
-    let mut last_autonomous_keepalive = Instant::now();
+    // In direct/LAN client mode (no Relay room code), trigger an immediate initial Heartbeat so
+    // a client waiting on the Main Menu registers with the Host right away instead of stalling 1.5s.
+    let mut last_autonomous_keepalive =
+        if mode == NetworkMode::Client && room_code.is_none() && remote_addr.is_some() {
+            Instant::now() - AUTONOMOUS_KEEPALIVE_INTERVAL
+        } else {
+            Instant::now()
+        };
+    let mut last_socket_err_report = Instant::now() - Duration::from_secs(5);
     let mut last_accepted_handshake: Option<(i32, f64, f32)> = None;
     let mut last_relay_handshake_refresh = Instant::now() - RELAY_HANDSHAKE_REFRESH_INTERVAL;
     let mut last_relay_handshake_tod_offset: Option<f32> = None;
@@ -1634,7 +1650,13 @@ fn udp_worker_loop(
         if need_hb || need_idle_player {
             let hb_packet = if need_hb {
                 last_autonomous_keepalive = now;
-                Some(PacketHeartbeat::new(assigned_id))
+                let hb_sender_id =
+                    if mode == NetworkMode::Client && room_code.is_none() && !has_assigned_room_id {
+                        0
+                    } else {
+                        assigned_id
+                    };
+                Some(PacketHeartbeat::new(hb_sender_id))
             } else {
                 None
             };
@@ -1680,7 +1702,12 @@ fn udp_worker_loop(
                 now,
             ) {
                 if let Some(ref hb) = hb_packet {
-                    let _ = socket.send_to(bytemuck::bytes_of(hb), target);
+                    if let Err(e) = socket.send_to(bytemuck::bytes_of(hb), target) {
+                        if now.duration_since(last_socket_err_report) >= Duration::from_secs(1) {
+                            crate::set_last_error(format!("UDP send_to {} failed: {}", target, e));
+                            last_socket_err_report = now;
+                        }
+                    }
                 }
                 if let Some(ref pkt) = idle_player_pkt {
                     let _ = socket.send_to(bytemuck::bytes_of(pkt), target);
@@ -2677,7 +2704,13 @@ fn udp_worker_loop(
 
         // 5. Periodic Ping / RTT Measurement (every 1 second)
         if last_ping.elapsed() >= Duration::from_millis(1000) {
-            let ping_packet = PacketPingPong::new(0, assigned_id, current_epoch_ms());
+            let ping_sender_id =
+                if mode == NetworkMode::Client && room_code.is_none() && !has_assigned_room_id {
+                    0
+                } else {
+                    assigned_id
+                };
+            let ping_packet = PacketPingPong::new(0, ping_sender_id, current_epoch_ms());
             let bytes = bytemuck::bytes_of(&ping_packet);
 
             if mode == NetworkMode::Host {
@@ -2970,6 +3003,7 @@ fn udp_worker_loop(
                     {
                         last_direct_host_rx = Some(now);
                     }
+                    let mut direct_src_peer_id: Option<u8> = None;
                     if mode == NetworkMode::Host && remote_addr != Some(src) && room_code.is_none() {
                         if let Some((new_peer_id, is_new)) = get_or_register_client_with_status(
                             &mut connected_peers,
@@ -2977,6 +3011,7 @@ fn udp_worker_loop(
                             &socket,
                             relay_target,
                         ) {
+                            direct_src_peer_id = Some(new_peer_id);
                             if is_new {
                                 clear_peer_dedup_seqs(
                                     new_peer_id,
@@ -2991,13 +3026,33 @@ fn udp_worker_loop(
                                     &mut recent_world_event_seqs,
                                     &mut recent_subchunk_seqs,
                                 );
+                                // Immediately dispatch cached WorldHandshake to new direct/LAN client
+                                // so Main Menu clients load the Host's world without waiting 2 seconds.
+                                if let Some(ref hs) = cached_world_handshake {
+                                    let _ = socket.send_to(bytemuck::bytes_of(hs), src);
+                                }
                             }
                         }
                     } else if remote_addr.is_none() {
                         remote_addr = Some(src);
                     }
+                    if mode == NetworkMode::Host
+                        && room_code.is_none()
+                        && direct_src_peer_id.is_none()
+                    {
+                        direct_src_peer_id = connected_peers
+                            .iter()
+                            .find(|p| p.addr == src)
+                            .map(|p| p.player_id);
+                    }
 
                     if len >= 4 && recv_buf[0] == 0x53 && recv_buf[1] == 0x43 && recv_buf[2] == 1 {
+                        if mode == NetworkMode::Client && room_code.is_none() {
+                            status_stat.store(
+                                crate::relay_hub::STATUS_MATCHED_DIRECT_P2P,
+                                Ordering::Relaxed,
+                            );
+                        }
                         let packet_type = recv_buf[3];
                         match packet_type {
                             PACKET_TYPE_ROOM_PEER_INFO => {
@@ -3099,10 +3154,20 @@ fn udp_worker_loop(
                                 if len >= 16 {
                                     let ping: PacketPingPong =
                                         bytemuck::pod_read_unaligned(&recv_buf[..16]);
-                                    if mode == NetworkMode::Host && (1..=7).contains(&ping.player_id)
-                                    {
-                                        touch_peer_by_id(&mut connected_peers, ping.player_id, now);
-                                        active_remotes.insert(ping.player_id, now);
+                                    if mode == NetworkMode::Host {
+                                        let effective_ping_id = if room_code.is_none() {
+                                            direct_src_peer_id.unwrap_or(ping.player_id)
+                                        } else {
+                                            ping.player_id
+                                        };
+                                        if (1..=7).contains(&effective_ping_id) {
+                                            touch_peer_by_id(
+                                                &mut connected_peers,
+                                                effective_ping_id,
+                                                now,
+                                            );
+                                            active_remotes.insert(effective_ping_id, now);
+                                        }
                                     } else if mode == NetworkMode::Client {
                                         last_host_packet = Some(now);
                                         if ping.player_id == 0 {
@@ -4661,7 +4726,12 @@ fn udp_worker_loop(
                             }
                             PACKET_TYPE_HEARTBEAT => {
                                 if mode == NetworkMode::Host {
-                                    let hb_id = if len >= 5 { recv_buf[4] } else { 0 };
+                                    let raw_hb_id = if len >= 5 { recv_buf[4] } else { 0 };
+                                    let hb_id = if room_code.is_none() {
+                                        direct_src_peer_id.unwrap_or(raw_hb_id)
+                                    } else {
+                                        raw_hb_id
+                                    };
                                     touch_peer_by_id(&mut connected_peers, hb_id, now);
                                     if (1..=7).contains(&hb_id) {
                                         active_remotes.insert(hb_id, now);
@@ -4707,6 +4777,7 @@ fn udp_worker_loop(
                                         // client filter its own packets and the Host's as duplicates.
                                         assigned_id = recv_buf[4];
                                         assigned_id_stat.store(assigned_id, Ordering::Relaxed);
+                                        has_assigned_room_id = true;
                                     }
                                 }
                             }
@@ -4787,7 +4858,11 @@ fn udp_worker_loop(
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     break;
                 }
-                Err(_) => {
+                Err(e) => {
+                    if now.duration_since(last_socket_err_report) >= Duration::from_secs(1) {
+                        crate::set_last_error(format!("UDP recv_from error: {}", e));
+                        last_socket_err_report = now;
+                    }
                     break;
                 }
             }

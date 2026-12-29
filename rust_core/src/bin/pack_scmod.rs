@@ -9,7 +9,7 @@ use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const MOD_VERSION: &str = "1.0.0-beta.1";
+const MOD_VERSION: &str = "1.0.0-beta.2";
 
 const REQUIRED_ANDROID_VOXEL_SYMBOLS: &[&str] = &[
     "sc_rust_init",
@@ -25,6 +25,12 @@ const REQUIRED_ANDROID_VOXEL_SYMBOLS: &[&str] = &[
     "sc_voxel_reset_peer_sync",
     "sc_rust_get_assigned_player_id",
     "sc_rust_get_active_room_code",
+    "sc_rust_get_last_error",
+    "sc_rust_lan_start_broadcast",
+    "sc_rust_lan_stop_broadcast",
+    "sc_rust_lan_start_scan",
+    "sc_rust_lan_stop_scan",
+    "sc_rust_lan_poll_hosts",
     "sc_rust_push_pickup_event",
     "sc_rust_poll_pickup_events",
     "sc_rust_push_world_event",
@@ -172,6 +178,20 @@ fn main() -> io::Result<()> {
                         abi,
                         missing.join(", ")
                     );
+                }
+            }
+            if abi == "arm64-v8a" {
+                match verify_arm64_16kb_page_alignment(so_path) {
+                    Ok(min_align) => {
+                        println!(
+                            "  [+] Android arm64-v8a 16 KB ELF alignment verified (min PT_LOAD p_align=0x{:X}): {}",
+                            min_align,
+                            so_path.display()
+                        );
+                    }
+                    Err(msg) => {
+                        println!("  [WARN/ANDROID-16KB] {}: {}", so_path.display(), msg);
+                    }
                 }
             }
         }
@@ -517,6 +537,52 @@ fn verify_android_elf_symbols(so_path: &Path) -> Result<(), Vec<&'static str>> {
     }
 }
 
+fn check_elf64_16kb_alignment_bytes(bytes: &[u8]) -> Result<u64, String> {
+    if bytes.len() < 64 || &bytes[0..4] != b"\x7FELF" || bytes[4] != 2 || bytes[5] != 1 {
+        return Err("Not a little-endian ELF64 binary".to_string());
+    }
+    let e_phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let e_phentsize = u16::from_le_bytes(bytes[54..56].try_into().unwrap()) as usize;
+    let e_phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+    if e_phentsize < 56 || e_phnum == 0 {
+        return Err("Invalid ELF64 program header table".to_string());
+    }
+    let mut min_align = u64::MAX;
+    let mut load_count = 0usize;
+    for i in 0..e_phnum {
+        let off = e_phoff
+            .checked_add(i * e_phentsize)
+            .ok_or_else(|| "ELF64 phoff overflow".to_string())?;
+        if off + 56 > bytes.len() {
+            return Err("Truncated ELF64 program header".to_string());
+        }
+        let p_type = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        if p_type == 1 {
+            // PT_LOAD
+            let p_align = u64::from_le_bytes(bytes[off + 48..off + 56].try_into().unwrap());
+            load_count += 1;
+            if p_align < min_align {
+                min_align = p_align;
+            }
+            if p_align < 16384 {
+                return Err(format!(
+                    "PT_LOAD[{}] has p_align=0x{:X} ({} B) < 16384 B; rebuild with -Wl,-z,max-page-size=16384",
+                    i, p_align, p_align
+                ));
+            }
+        }
+    }
+    if load_count == 0 {
+        return Err("No PT_LOAD segments found in ELF64".to_string());
+    }
+    Ok(min_align)
+}
+
+fn verify_arm64_16kb_page_alignment(so_path: &Path) -> Result<u64, String> {
+    let bytes = fs::read(so_path).map_err(|e| format!("Failed to read {}: {}", so_path.display(), e))?;
+    check_elf64_16kb_alignment_bytes(&bytes)
+}
+
 fn try_rebuild_android_ndk(rust_core_dir: &Path) -> bool {
     let has_ndk = Command::new("cargo")
         .args(["ndk", "--version"])
@@ -600,5 +666,28 @@ mod tests {
             check_elf_symbols_bytes(&buf),
             Err(vec!["sc_voxel_flush_to_disk", "sc_voxel_get_stats"])
         );
+    }
+
+    #[test]
+    fn check_elf64_16kb_alignment_accepts_16kb_and_rejects_4kb() {
+        let build_minimal_elf64 = |p_align: u64| -> Vec<u8> {
+            let mut elf = vec![0u8; 64 + 56];
+            elf[0..4].copy_from_slice(b"\x7FELF");
+            elf[4] = 2; // ELFCLASS64
+            elf[5] = 1; // ELFDATA2LSB
+            elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+            // PT_LOAD program header at offset 64
+            elf[64..68].copy_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
+            elf[64 + 48..64 + 56].copy_from_slice(&p_align.to_le_bytes()); // p_align
+            elf
+        };
+
+        let ok_elf = build_minimal_elf64(16384);
+        assert_eq!(check_elf64_16kb_alignment_bytes(&ok_elf), Ok(16384));
+
+        let bad_elf = build_minimal_elf64(4096);
+        assert!(check_elf64_16kb_alignment_bytes(&bad_elf).is_err());
     }
 }

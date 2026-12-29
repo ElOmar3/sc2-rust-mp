@@ -506,6 +506,50 @@ namespace Game
         }
     }
 
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    public unsafe struct LanHostEntryFFI
+    {
+        public uint Ipv4Be;
+        public ushort Port;
+        public byte PlayerCount;
+        public byte MaxPlayers;
+        public byte GameMode;
+        public byte HostNameLen;
+        public byte WorldNameLen;
+        public byte Reserved;
+        public fixed byte HostName[32];
+        public fixed byte WorldName[32];
+
+        public string GetIpAddressString()
+        {
+            byte b0 = (byte)((Ipv4Be >> 24) & 0xFF);
+            byte b1 = (byte)((Ipv4Be >> 16) & 0xFF);
+            byte b2 = (byte)((Ipv4Be >> 8) & 0xFF);
+            byte b3 = (byte)(Ipv4Be & 0xFF);
+            return $"{b0}.{b1}.{b2}.{b3}";
+        }
+
+        public string GetHostName()
+        {
+            int len = Math.Min((int)HostNameLen, 32);
+            if (len <= 0) return "Host";
+            fixed (byte* p = HostName)
+            {
+                return Encoding.UTF8.GetString(p, len);
+            }
+        }
+
+        public string GetWorldName()
+        {
+            int len = Math.Min((int)WorldNameLen, 32);
+            if (len <= 0) return "LAN";
+            fixed (byte* p = WorldName)
+            {
+                return Encoding.UTF8.GetString(p, len);
+            }
+        }
+    }
+
     public enum NetworkMode : byte
     {
         Offline = 0,
@@ -519,6 +563,44 @@ namespace Game
         private const string ModPackageName = "com.sc2.netcore";
 
         private static readonly object s_nativeExtractLock = new();
+        private static bool s_nativeCoreReady;
+        private static string s_lastNativeLoadError = string.Empty;
+
+        public static bool IsNativeCoreReady => s_nativeCoreReady;
+        public static string LastNativeLoadError => s_lastNativeLoadError;
+
+        public static bool TryInitializeNativeCore(out string error)
+        {
+            try
+            {
+                int rc = sc_rust_init();
+                if (rc == 0)
+                {
+                    s_nativeCoreReady = true;
+                    s_lastNativeLoadError = string.Empty;
+                    error = string.Empty;
+                    return true;
+                }
+
+                string nativeErr = GetLastNativeError();
+                s_nativeCoreReady = false;
+                s_lastNativeLoadError = string.IsNullOrEmpty(nativeErr)
+                    ? $"sc_rust_init fallo (codigo={rc})."
+                    : nativeErr;
+                error = s_lastNativeLoadError;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                s_nativeCoreReady = false;
+                if (string.IsNullOrEmpty(s_lastNativeLoadError))
+                {
+                    s_lastNativeLoadError = ex.Message;
+                }
+                error = s_lastNativeLoadError;
+                return false;
+            }
+        }
 #if SC2_EXTERNAL_REFS
         private static ModEntity s_modEntity;
 
@@ -661,7 +743,8 @@ namespace Game
                 else
                 {
                     targetFileName = "libsc_net_core.so";
-                    if (RuntimeInformation.ProcessArchitecture == Architecture.Arm)
+                    Architecture arch = RuntimeInformation.ProcessArchitecture;
+                    if (arch == Architecture.Arm)
                     {
                         abiFolder = "armeabi-v7a";
                         entryCandidates = new[]
@@ -670,7 +753,7 @@ namespace Game
                             "armeabi-v7a/libsc_net_core.so"
                         };
                     }
-                    else
+                    else if (arch == Architecture.Arm64)
                     {
                         abiFolder = "arm64-v8a";
                         entryCandidates = new[]
@@ -679,6 +762,12 @@ namespace Game
                             "arm64-v8a/libsc_net_core.so",
                             "libsc_net_core.so"
                         };
+                    }
+                    else
+                    {
+                        s_lastNativeLoadError = $"Arquitectura Android/Unix no soportada ({arch}); se requiere arm64-v8a o armeabi-v7a.";
+                        Engine.Log.Error($"[SC2-NetCore] {s_lastNativeLoadError}");
+                        return IntPtr.Zero;
                     }
                 }
 
@@ -696,11 +785,14 @@ namespace Game
 
                 if (payload == null || payload.Length == 0)
                 {
+                    s_lastNativeLoadError = $"Binario nativo no encontrado dentro de SC2NetCore.scmod ({abiFolder}).";
+                    Engine.Log.Error($"[SC2-NetCore] {s_lastNativeLoadError}");
                     return IntPtr.Zero;
                 }
 
                 byte[] expectedHash = SHA256.HashData(payload);
                 string hashPrefix = Convert.ToHexString(expectedHash).Substring(0, 12).ToLowerInvariant();
+                string lastLoadDetail = string.Empty;
 
                 foreach (string extractDir in GetSafeNativeExtractDirs(isWin, abiFolder))
                 {
@@ -711,18 +803,33 @@ namespace Game
                         string loadPath = EnsureNativeFileOnDisk(primaryPath, extractDir, targetFileName, hashPrefix, payload, expectedHash, isWin);
                         if (!string.IsNullOrEmpty(loadPath))
                         {
-                            if (NativeLibrary.TryLoad(loadPath, out IntPtr handle))
+                            try
                             {
-                                Engine.Log.Information($"[SC2-NetCore] Loaded native core ({matchedEntry}, sha256={hashPrefix}) from '{loadPath}'.");
-                                return handle;
+                                IntPtr handle = NativeLibrary.Load(loadPath);
+                                if (handle != IntPtr.Zero)
+                                {
+                                    s_lastNativeLoadError = string.Empty;
+                                    Engine.Log.Information($"[SC2-NetCore] Loaded native core ({matchedEntry}, sha256={hashPrefix}) from '{loadPath}'.");
+                                    return handle;
+                                }
                             }
-                            Engine.Log.Warning($"[SC2-NetCore] NativeLibrary.TryLoad returned false for '{loadPath}', trying next candidate directory...");
+                            catch (Exception loadEx)
+                            {
+                                lastLoadDetail = $"{loadPath}: {loadEx.Message}";
+                                Engine.Log.Warning($"[SC2-NetCore] NativeLibrary.Load failed for '{loadPath}': {loadEx.Message}");
+                            }
                         }
                     }
                     catch (Exception ex)
                     {
+                        lastLoadDetail = $"{extractDir}: {ex.Message}";
                         Engine.Log.Warning($"[SC2-NetCore] Native extraction fallback notice in '{extractDir}': {ex.Message}");
                     }
+                }
+
+                if (!string.IsNullOrEmpty(lastLoadDetail))
+                {
+                    s_lastNativeLoadError = $"No se pudo cargar nucleo nativo ({abiFolder}): {lastLoadDetail}";
                 }
             }
 #endif
@@ -884,21 +991,13 @@ namespace Game
         {
             if (FileMatchesHash(primaryPath, payload.Length, expectedHash))
             {
-                TryMarkUnixExecutable(primaryPath, isWin);
+                TryMarkUnixReadOnlyExecutable(primaryPath, isWin);
                 return primaryPath;
             }
 
-            string tmpPath = $"{primaryPath}.{Environment.ProcessId}.tmp";
-            try
+            if (TryWriteAndReplaceNativeFile(primaryPath, payload, isWin))
             {
-                File.WriteAllBytes(tmpPath, payload);
-                File.Move(tmpPath, primaryPath, overwrite: true);
-                TryMarkUnixExecutable(primaryPath, isWin);
                 return primaryPath;
-            }
-            catch
-            {
-                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
             }
 
             // If primaryPath is locked by another running game instance (e.g., side-by-side Windows testing
@@ -908,22 +1007,53 @@ namespace Game
             string versionedPath = Path.Combine(extractDir, $"{stem}_{hashPrefix}{ext}");
             if (FileMatchesHash(versionedPath, payload.Length, expectedHash))
             {
-                TryMarkUnixExecutable(versionedPath, isWin);
+                TryMarkUnixReadOnlyExecutable(versionedPath, isWin);
                 return versionedPath;
             }
 
-            string versionedTmp = $"{versionedPath}.{Environment.ProcessId}.tmp";
+            if (TryWriteAndReplaceNativeFile(versionedPath, payload, isWin))
+            {
+                return versionedPath;
+            }
+
+            return File.Exists(versionedPath) ? versionedPath : string.Empty;
+        }
+
+        private static bool TryWriteAndReplaceNativeFile(string targetPath, byte[] payload, bool isWin)
+        {
+            string tmpPath = $"{targetPath}.{Environment.ProcessId}.tmp";
             try
             {
-                File.WriteAllBytes(versionedTmp, payload);
-                File.Move(versionedTmp, versionedPath, overwrite: true);
-                TryMarkUnixExecutable(versionedPath, isWin);
-                return versionedPath;
+                File.WriteAllBytes(tmpPath, payload);
+                // Mark 0555 (read + execute, NO write) BEFORE atomic replace so Android 14+ W^X /
+                // Safer DCL policies see a read-only executable file immediately on rename.
+                TryMarkUnixReadOnlyExecutable(tmpPath, isWin);
+                try
+                {
+                    File.Move(tmpPath, targetPath, overwrite: true);
+                }
+                catch (Exception moveEx) when (!isWin && (moveEx is UnauthorizedAccessException || moveEx is IOException))
+                {
+                    // If an older 0555 read-only .so blocks overwrite on a strict FS, restore write
+                    // permission and delete the stale file before retrying the atomic move.
+                    TryPrepareUnixOverwrite(targetPath);
+                    File.Move(tmpPath, targetPath, overwrite: true);
+                }
+                TryMarkUnixReadOnlyExecutable(targetPath, isWin);
+                return true;
             }
             catch
             {
-                try { if (File.Exists(versionedTmp)) File.Delete(versionedTmp); } catch { }
-                return File.Exists(versionedPath) ? versionedPath : string.Empty;
+                try
+                {
+                    if (File.Exists(tmpPath))
+                    {
+                        TryPrepareUnixOverwrite(tmpPath);
+                        File.Delete(tmpPath);
+                    }
+                }
+                catch { }
+                return false;
             }
         }
 
@@ -943,16 +1073,31 @@ namespace Game
             }
         }
 
-        private static void TryMarkUnixExecutable(string path, bool isWin)
+        private static void TryPrepareUnixOverwrite(string path)
+        {
+            if (OperatingSystem.IsWindows() || string.IsNullOrEmpty(path)) return;
+            try
+            {
+                if (!File.Exists(path)) return;
+                File.SetUnixFileMode(
+                    path,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+                File.Delete(path);
+            }
+            catch { }
+        }
+
+        private static void TryMarkUnixReadOnlyExecutable(string path, bool isWin)
         {
             if (isWin) return;
             try
             {
                 if (!OperatingSystem.IsWindows())
                 {
+                    // 0555 (r-xr-xr-x): read-only executable satisfies Android 14+ W^X / Safer DCL.
                     File.SetUnixFileMode(
                         path,
-                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                        UnixFileMode.UserRead | UnixFileMode.UserExecute
                         | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
                         | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
                 }
@@ -1086,6 +1231,34 @@ namespace Game
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern void sc_rust_shutdown();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern nuint sc_rust_get_last_error(byte* bufOut, nuint maxLen);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int sc_rust_lan_start_broadcast(
+            ushort hostPort,
+            byte playerCount,
+            byte maxPlayers,
+            byte gameMode,
+            byte* hostNamePtr,
+            nuint hostNameLen,
+            byte* worldNamePtr,
+            nuint worldNameLen,
+            byte* extraBroadcastsPtr,
+            nuint extraBroadcastsLen);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void sc_rust_lan_stop_broadcast();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int sc_rust_lan_start_scan(byte* extraBroadcastsPtr, nuint extraBroadcastsLen);
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void sc_rust_lan_stop_scan();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern nuint sc_rust_lan_poll_hosts(LanHostEntryFFI* outPtr, nuint maxLen);
 
         public static int StartNetwork(NetworkMode mode, ushort bindPort, string remoteIp, ushort remotePort)
         {
@@ -1444,6 +1617,116 @@ namespace Game
         public static bool VoxelResetPeerSync(byte peerId)
         {
             return sc_voxel_reset_peer_sync(peerId) == 0;
+        }
+
+        public static string GetLastNativeError()
+        {
+            try
+            {
+                byte[] buf = new byte[256];
+                fixed (byte* pBuf = buf)
+                {
+                    nuint written = sc_rust_get_last_error(pBuf, (nuint)buf.Length);
+                    if (written > 0)
+                    {
+                        return Encoding.UTF8.GetString(buf, 0, (int)Math.Min((ulong)written, (ulong)buf.Length));
+                    }
+                }
+            }
+            catch { }
+            return string.Empty;
+        }
+
+        public static bool LanStartBroadcast(
+            ushort hostPort,
+            byte playerCount,
+            byte maxPlayers,
+            byte gameMode,
+            string hostName,
+            string worldName,
+            string extraBroadcastsCsv)
+        {
+            if (!s_nativeCoreReady) return false;
+            try
+            {
+                byte[] hostBytes = Encoding.UTF8.GetBytes(string.IsNullOrWhiteSpace(hostName) ? "Host" : hostName.Trim());
+                byte[] worldBytes = Encoding.UTF8.GetBytes(string.IsNullOrWhiteSpace(worldName) ? "LAN" : worldName.Trim());
+                byte[] bcastBytes = string.IsNullOrWhiteSpace(extraBroadcastsCsv)
+                    ? Array.Empty<byte>()
+                    : Encoding.UTF8.GetBytes(extraBroadcastsCsv.Trim());
+
+                fixed (byte* pHost = hostBytes)
+                fixed (byte* pWorld = worldBytes)
+                fixed (byte* pBcast = bcastBytes)
+                {
+                    return sc_rust_lan_start_broadcast(
+                        hostPort,
+                        playerCount,
+                        maxPlayers,
+                        gameMode,
+                        pHost,
+                        (nuint)hostBytes.Length,
+                        pWorld,
+                        (nuint)worldBytes.Length,
+                        bcastBytes.Length > 0 ? pBcast : null,
+                        (nuint)bcastBytes.Length) == 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void LanStopBroadcast()
+        {
+            if (!s_nativeCoreReady) return;
+            try { sc_rust_lan_stop_broadcast(); } catch { }
+        }
+
+        public static bool LanStartScan(string extraBroadcastsCsv)
+        {
+            if (!s_nativeCoreReady) return false;
+            try
+            {
+                byte[] bcastBytes = string.IsNullOrWhiteSpace(extraBroadcastsCsv)
+                    ? Array.Empty<byte>()
+                    : Encoding.UTF8.GetBytes(extraBroadcastsCsv.Trim());
+                fixed (byte* pBcast = bcastBytes)
+                {
+                    return sc_rust_lan_start_scan(
+                        bcastBytes.Length > 0 ? pBcast : null,
+                        (nuint)bcastBytes.Length) == 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static void LanStopScan()
+        {
+            if (!s_nativeCoreReady) return;
+            try { sc_rust_lan_stop_scan(); } catch { }
+        }
+
+        public static int LanPollHosts(LanHostEntryFFI[] buffer)
+        {
+            if (!s_nativeCoreReady || buffer == null || buffer.Length == 0) return 0;
+            try
+            {
+                fixed (LanHostEntryFFI* pBuf = buffer)
+                {
+                    nuint count = sc_rust_lan_poll_hosts(pBuf, (nuint)buffer.Length);
+                    int n = (int)Math.Min((ulong)count, (ulong)buffer.Length);
+                    return n > 0 ? n : 0;
+                }
+            }
+            catch
+            {
+                return 0;
+            }
         }
 
         private static uint ParseIp(string ip)

@@ -494,6 +494,37 @@ impl RoomSocialFFI {
     }
 }
 
+/// Discovered LAN host entry synchronized across the FFI boundary.
+///
+/// Memory layout:
+/// - Exact size: 76 bytes
+/// - Alignment: 4 bytes
+/// - Zero implicit padding.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct LanHostEntryFFI {
+    /// Big-endian IPv4 address octets (e.g. 192.168.1.42 -> 0xC0A8012A).
+    pub ipv4_be: u32,
+    /// Host UDP gameplay port (e.g. 28910).
+    pub port: u16,
+    /// Currently connected players (including host).
+    pub player_count: u8,
+    /// Maximum players supported by the host.
+    pub max_players: u8,
+    /// GameMode enum value.
+    pub game_mode: u8,
+    /// UTF-8 byte length of `host_name` (<= 32).
+    pub host_name_len: u8,
+    /// UTF-8 byte length of `world_name` (<= 32).
+    pub world_name_len: u8,
+    /// Explicit padding to 4-byte boundary.
+    pub reserved: u8,
+    /// UTF-8 encoded host display name.
+    pub host_name: [u8; 32],
+    /// UTF-8 encoded world name.
+    pub world_name: [u8; 32],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,5 +1008,29 @@ mod tests {
         assert_eq!(bytes.len(), 148);
         let recovered: &RoomSocialFFI = bytemuck::from_bytes(bytes);
         assert_eq!(recovered, &msg);
+    }
+
+    #[test]
+    fn test_lan_host_entry_ffi_layout() {
+        assert_eq!(
+            size_of::<LanHostEntryFFI>(),
+            76,
+            "LanHostEntryFFI must be exactly 76 bytes"
+        );
+        assert_eq!(
+            align_of::<LanHostEntryFFI>(),
+            4,
+            "LanHostEntryFFI must have 4-byte alignment"
+        );
+        assert_eq!(offset_of!(LanHostEntryFFI, ipv4_be), 0);
+        assert_eq!(offset_of!(LanHostEntryFFI, port), 4);
+        assert_eq!(offset_of!(LanHostEntryFFI, player_count), 6);
+        assert_eq!(offset_of!(LanHostEntryFFI, max_players), 7);
+        assert_eq!(offset_of!(LanHostEntryFFI, game_mode), 8);
+        assert_eq!(offset_of!(LanHostEntryFFI, host_name_len), 9);
+        assert_eq!(offset_of!(LanHostEntryFFI, world_name_len), 10);
+        assert_eq!(offset_of!(LanHostEntryFFI, reserved), 11);
+        assert_eq!(offset_of!(LanHostEntryFFI, host_name), 12);
+        assert_eq!(offset_of!(LanHostEntryFFI, world_name), 44);
     }
 }

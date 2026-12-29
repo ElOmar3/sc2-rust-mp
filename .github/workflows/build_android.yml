@@ -34,6 +34,7 @@ jobs:
         run: |
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android24-clang"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
           export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
           export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK_BIN/armv7a-linux-androideabi24-clang"
@@ -57,6 +58,12 @@ jobs:
               sc_rust_start_network_endpoint \
               sc_rust_join_or_host_room_endpoint \
               sc_rust_get_active_room_code \
+              sc_rust_get_last_error \
+              sc_rust_lan_start_broadcast \
+              sc_rust_lan_stop_broadcast \
+              sc_rust_lan_start_scan \
+              sc_rust_lan_stop_scan \
+              sc_rust_lan_poll_hosts \
               sc_voxel_init_store \
               sc_rust_push_creature_sync \
               sc_rust_push_room_social \
@@ -66,6 +73,27 @@ jobs:
               grep -qao "$sym" "$so" || { echo "MISSING SYMBOL $sym in $so"; exit 1; }
             done
           done
+
+          # Verify Android 15/16 16 KB page alignment on arm64-v8a PT_LOAD segments
+          python3 - <<'EOF'
+          import struct, sys
+          path = "rust_core/target/aarch64-linux-android/release/libsc_net_core.so"
+          data = open(path, "rb").read()
+          e_phoff = struct.unpack_from("<Q", data, 32)[0]
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+          load_count = 0
+          for i in range(e_phnum):
+              off = e_phoff + i * e_phentsize
+              p_type = struct.unpack_from("<I", data, off)[0]
+              if p_type == 1:
+                  p_align = struct.unpack_from("<Q", data, off + 48)[0]
+                  load_count += 1
+                  if p_align < 16384:
+                      print(f"ERROR: PT_LOAD[{i}] p_align={p_align} < 16384 in {path}")
+                      sys.exit(1)
+          assert load_count > 0, "No PT_LOAD segments found"
+          print(f"Verified {load_count} PT_LOAD segments >= 16384B alignment in {path}")
+          EOF
 
       - name: Upload Android .so artifacts
         uses: actions/upload-artifact@v4
